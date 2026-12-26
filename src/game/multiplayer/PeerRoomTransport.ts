@@ -30,8 +30,8 @@ const WORLD_EVENT_TTL_MS = 30_000;
 const MAX_RECENT_WORLD_EVENTS = 40;
 const DISCONNECT_GRACE_MS = 5000;
 const STATUS_FLAP_GRACE_MS = 1800;
-const GUEST_CONNECT_TIMEOUT_MS = 12_000;
-const MAX_GUEST_CONN_RETRIES = 3;
+const GUEST_CONNECT_TIMEOUT_MS = 7500;
+const MAX_GUEST_CONN_RETRIES = 2;
 const VALID_CHARACTERS = new Set<CharacterId>(['marcos', 'noy']);
 
 type LocalStatePayload = Omit<RemotePlayerState, 'characterId' | 'updatedAt'>;
@@ -703,8 +703,13 @@ export class PeerRoomTransport {
       return;
     }
     this.guestConnRetries = 0;
+    if (!this.connected) {
+      this.callbacks.onError?.(
+        `A sala "${this.roomId}" está ocupada ou sem resposta. Tente usar outro código de sala (ex: ${this.roomId}2).`,
+      );
+    }
     this.teardownPeer();
-    this.scheduleRetry(seq, 800);
+    this.scheduleRetry(seq, 1200);
   }
 
   private flushPendingOutgoing(conn: DataConnection): void {
