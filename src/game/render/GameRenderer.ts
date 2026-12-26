@@ -229,6 +229,8 @@ export class GameRenderer {
   private remoteSmoothX: number | null = null;
   private remoteSmoothY: number | null = null;
   private remoteSmoothId: CharacterId | null = null;
+  private lastValidRemoteImg: HTMLImageElement | null = null;
+  private lastValidRemoteImgChar: CharacterId | null = null;
   private overheadPhrases = new Map<
     CharacterId,
     { text: string; elapsed: number; duration: number; accent: string }
@@ -708,6 +710,8 @@ export class GameRenderer {
       this.remoteSmoothX = null;
       this.remoteSmoothY = null;
       this.remoteSmoothId = null;
+      this.lastValidRemoteImg = null;
+      this.lastValidRemoteImgChar = null;
     }
 
     // Casa de Marcos centralizada
@@ -2831,7 +2835,15 @@ export class GameRenderer {
   ): void {
     const drawX = Math.round(screenCenterX + interpX - camX);
     const drawY = Math.round(screenCenterY + interpY - camY - remote.z);
-    const img = sprites.getImage(remote.frameSrc);
+    const rawImg = sprites.getImage(remote.frameSrc);
+    let img: HTMLImageElement | null = null;
+    if (rawImg && rawImg.naturalWidth && rawImg.naturalHeight) {
+      img = rawImg;
+      this.lastValidRemoteImg = rawImg;
+      this.lastValidRemoteImgChar = remote.characterId;
+    } else if (this.lastValidRemoteImg && this.lastValidRemoteImgChar === remote.characterId) {
+      img = this.lastValidRemoteImg;
+    }
     const isNoy = remote.characterId === 'noy';
     const badgeColor = isNoy ? '#9B4D6A' : '#2B3A4D';
     const label = isNoy ? 'Noy' : 'Marcos';

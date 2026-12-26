@@ -11,6 +11,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import type { RadioSyncState } from '../game/multiplayer/types';
 import {
   loadSavedRadioSlots,
   loadSavedRadioVolume,
@@ -131,6 +132,8 @@ function mapYtError(code: number): string {
 
 interface RadioModalProps {
   isOpen: boolean;
+  remoteRadioState?: RadioSyncState | null;
+  onLocalRadioSync?: (state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'>) => void;
   onOpen: () => void;
   onClose: () => void;
   onPlayingChange: (playing: boolean) => void;
@@ -139,11 +142,13 @@ interface RadioModalProps {
 /**
  * Rádio retrô da vila com até 3 links do YouTube salvos localmente.
  * Mostra o clipe quando aberto, mantém o iframe vivo ao minimizar para continuar
- * tocando enquanto o jogador anda/dança, pausa a música do jogo e avança
- * automaticamente para a próxima música ao terminar.
+ * tocando enquanto o jogador anda/dança, pausa a música do jogo, avança
+ * automaticamente ao terminar e sincroniza com o outro jogador no multiplayer.
  */
 export function RadioModal({
   isOpen,
+  remoteRadioState = null,
+  onLocalRadioSync,
   onOpen,
   onClose,
   onPlayingChange,
@@ -155,6 +160,7 @@ export function RadioModal({
   const [isBuffering, setIsBuffering] = useState(false);
   const [volume, setVolume] = useState<number>(() => loadSavedRadioVolume());
   const [error, setError] = useState<string | null>(null);
+  const [pickedByLabel, setPickedByLabel] = useState<string | null>(null);
 
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
@@ -163,15 +169,42 @@ export function RadioModal({
   const loadedVideoIdRef = useRef<string | null>(null);
   const pendingVideoIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const lastRemoteRadioAtRef = useRef<number>(0);
+  const applyingRemoteRef = useRef<boolean>(false);
 
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
   const activeSlotRef = useRef(activeSlot);
   activeSlotRef.current = activeSlot;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
   const volumeRef = useRef(volume);
   volumeRef.current = volume;
   const onPlayingChangeRef = useRef(onPlayingChange);
   onPlayingChangeRef.current = onPlayingChange;
+  const onLocalRadioSyncRef = useRef(onLocalRadioSync);
+  onLocalRadioSyncRef.current = onLocalRadioSync;
+
+  const emitRadioSync = useCallback(
+    (nextActiveSlot: number | null, nextSlots: RadioTrackSlot[], nextIsPlaying: boolean) => {
+      if (applyingRemoteRef.current) return;
+      const slot = nextActiveSlot !== null ? nextSlots[nextActiveSlot] : null;
+      const url = slot?.url ?? '';
+      const videoId = slot ? parseYouTubeVideoId(url) : null;
+      onLocalRadioSyncRef.current?.({
+        activeSlot: nextActiveSlot,
+        videoId,
+        url,
+        isPlaying: nextIsPlaying,
+        slots: nextSlots.map((s, idx) => ({
+          id: s.id ?? idx,
+          url: s.url,
+          label: s.label || `Música ${idx + 1}`,
+        })),
+      });
+    },
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -237,7 +270,11 @@ export function RadioModal({
     }
   }, []);
 
-  const advanceToNextTrack = useCallback(() => {
+  const advanceToNextTrack = useCallback((fromEndedEvent = false) => {
+    // Evita salto duplo se o outro jogador já avançou automaticamente logo antes
+    if (fromEndedEvent && Date.now() - lastRemoteRadioAtRef.current < 2500) {
+      return;
+    }
     const current = activeSlotRef.current;
     const list = slotsRef.current;
     for (let step = 1; step <= 3; step += 1) {
@@ -246,9 +283,11 @@ export function RadioModal({
       if (vid) {
         activeSlotRef.current = candidateIdx;
         setActiveSlot(candidateIdx);
+        setPickedByLabel(null);
         setError(null);
         setIsBuffering(true);
         onPlayingChangeRef.current(true);
+        emitRadioSync(candidateIdx, list, true);
 
         if (playerRef.current && playerReadyRef.current) {
           try {
@@ -271,7 +310,8 @@ export function RadioModal({
     setIsPlaying(false);
     setIsBuffering(false);
     onPlayingChangeRef.current(false);
-  }, []);
+    emitRadioSync(null, list, false);
+  }, [emitRadioSync]);
 
   const advanceToNextTrackRef = useRef(advanceToNextTrack);
   advanceToNextTrackRef.current = advanceToNextTrack;
@@ -372,7 +412,7 @@ export function RadioModal({
                   setIsBuffering(false);
                   onPlayingChangeRef.current(false);
                 } else if (event.data === 0) {
-                  advanceToNextTrackRef.current();
+                  advanceToNextTrackRef.current(true);
                 }
               },
               onError: (event) => {
@@ -413,9 +453,89 @@ export function RadioModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, onClose]);
 
+  // Aplica o estado do rádio enviado pelo outro jogador sem gerar loop de eco
+  useEffect(() => {
+    if (!remoteRadioState) return;
+    if (remoteRadioState.updatedAt <= lastRemoteRadioAtRef.current) return;
+    lastRemoteRadioAtRef.current = remoteRadioState.updatedAt;
+    applyingRemoteRef.current = true;
+
+    const currentSlots = slotsRef.current;
+    const nextSlots: RadioTrackSlot[] =
+      Array.isArray(remoteRadioState.slots) && remoteRadioState.slots.length > 0
+        ? [0, 1, 2].map((idx) => {
+            const incoming = remoteRadioState.slots[idx];
+            return {
+              id: incoming?.id ?? currentSlots[idx]?.id ?? idx,
+              url: incoming?.url ?? '',
+              label: incoming?.label ?? currentSlots[idx]?.label ?? `Música ${idx + 1}`,
+            };
+          })
+        : currentSlots;
+
+    const slotsChanged = nextSlots.some((s, idx) => s.url !== currentSlots[idx]?.url);
+    if (slotsChanged) {
+      slotsRef.current = nextSlots;
+      setSlots(nextSlots);
+    }
+
+    const chooserName = remoteRadioState.updatedBy === 'noy' ? 'Noy' : 'Marcos';
+    if (remoteRadioState.activeSlot !== null && remoteRadioState.videoId) {
+      setHasOpened(true);
+      setError(null);
+      setPickedByLabel(chooserName);
+      activeSlotRef.current = remoteRadioState.activeSlot;
+      setActiveSlot(remoteRadioState.activeSlot);
+
+      if (remoteRadioState.isPlaying) {
+        setIsBuffering(true);
+        onPlayingChangeRef.current(true);
+        ensurePlayerAndPlay(remoteRadioState.videoId);
+      } else {
+        try {
+          if (loadedVideoIdRef.current === remoteRadioState.videoId) {
+            playerRef.current?.pauseVideo();
+          }
+        } catch {
+          // Sem ação
+        }
+        setIsPlaying(false);
+        setIsBuffering(false);
+        onPlayingChangeRef.current(false);
+      }
+    } else if (remoteRadioState.activeSlot === null) {
+      try {
+        playerRef.current?.stopVideo();
+      } catch {
+        // Sem ação
+      }
+      setPickedByLabel(null);
+      setIsPlaying(false);
+      setIsBuffering(false);
+      activeSlotRef.current = null;
+      setActiveSlot(null);
+      pendingVideoIdRef.current = null;
+      onPlayingChangeRef.current(false);
+    }
+
+    window.setTimeout(() => {
+      applyingRemoteRef.current = false;
+    }, 0);
+  }, [remoteRadioState, ensurePlayerAndPlay]);
+
   const handleSlotChange = (index: number, url: string) => {
     setError(null);
-    setSlots((prev) => prev.map((slot, i) => (i === index ? { ...slot, url } : slot)));
+    const prevUrl = slotsRef.current[index]?.url ?? '';
+    const prevVid = parseYouTubeVideoId(prevUrl);
+    const nextVid = parseYouTubeVideoId(url);
+    const nextSlots = slotsRef.current.map((slot, i) => (i === index ? { ...slot, url } : slot));
+    slotsRef.current = nextSlots;
+    setSlots(nextSlots);
+
+    // Sincroniza quando um link válido é colado/alterado ou apagado (evita spam por tecla)
+    if (nextVid !== prevVid && (nextVid !== null || (prevVid !== null && url.trim() === ''))) {
+      emitRadioSync(activeSlotRef.current, nextSlots, isPlayingRef.current);
+    }
   };
 
   const handlePlaySlot = (index: number) => {
@@ -439,16 +559,19 @@ export function RadioModal({
       }
       setIsPlaying(false);
       onPlayingChange(false);
+      emitRadioSync(index, slotsRef.current, false);
       return;
     }
 
     setHasOpened(true);
+    setPickedByLabel(null);
     activeSlotRef.current = index;
     setActiveSlot(index);
     setIsBuffering(true);
     // Pausa imediatamente a música do jogo enquanto carrega/toca o YouTube
     onPlayingChange(true);
     ensurePlayerAndPlay(videoId);
+    emitRadioSync(index, slotsRef.current, true);
   };
 
   const handleStop = () => {
@@ -457,12 +580,14 @@ export function RadioModal({
     } catch {
       // Sem ação
     }
+    setPickedByLabel(null);
     setIsPlaying(false);
     setIsBuffering(false);
     activeSlotRef.current = null;
     setActiveSlot(null);
     pendingVideoIdRef.current = null;
     onPlayingChange(false);
+    emitRadioSync(null, slotsRef.current, false);
   };
 
   const handleTogglePlayPause = () => {
@@ -505,7 +630,10 @@ export function RadioModal({
             title="Abrir Rádio"
           >
             <Radio className={`h-3.5 w-3.5 ${isPlaying ? 'animate-pulse text-[#fde047]' : ''}`} />
-            <span>Música {activeSlot + 1}</span>
+            <span>
+              Música {activeSlot + 1}
+              {pickedByLabel ? ` · ${pickedByLabel}` : ''}
+            </span>
           </button>
           <button
             type="button"
@@ -517,7 +645,7 @@ export function RadioModal({
           </button>
           <button
             type="button"
-            onClick={advanceToNextTrack}
+            onClick={() => advanceToNextTrack(false)}
             aria-label="Próxima música"
             className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-xl bg-white/10 hover:bg-white/20"
           >
@@ -561,7 +689,9 @@ export function RadioModal({
                     Rádio da Vila
                   </h2>
                   <p className="text-[11px] text-[#fde68a]/85">
-                    Até 3 links do YouTube com troca automática
+                    {pickedByLabel
+                      ? `Música escolhida por ${pickedByLabel}`
+                      : 'Até 3 links do YouTube com troca automática'}
                   </p>
                 </div>
               </div>
@@ -702,7 +832,7 @@ export function RadioModal({
                   <button
                     type="button"
                     disabled={!hasValidTrack}
-                    onClick={advanceToNextTrack}
+                    onClick={() => advanceToNextTrack(false)}
                     aria-label="Próxima música"
                     className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl border border-[#6b3a17]/25 bg-white/80 text-[#5a3014] active:scale-95 disabled:opacity-40 sm:h-9 sm:w-9"
                   >

@@ -32,6 +32,22 @@ export interface DialogueMessage {
   timestamp: number;
 }
 
+export interface RadioSyncSlot {
+  id: number;
+  url: string;
+  label: string;
+}
+
+export interface RadioSyncState {
+  activeSlot: number | null;
+  videoId: string | null;
+  url: string;
+  isPlaying: boolean;
+  slots: RadioSyncSlot[];
+  updatedAt: number;
+  updatedBy: CharacterId;
+}
+
 export interface RoomSnapshot {
   roomId: string;
   slots: Record<CharacterId, boolean>;
@@ -40,6 +56,7 @@ export interface RoomSnapshot {
   assignedSlot: CharacterId | null;
   dialogueEpoch?: number;
   recentTransfers?: FlowerTransferEvent[];
+  radioState?: RadioSyncState | null;
 }
 
 export interface FlowerTransferEvent {
@@ -56,7 +73,8 @@ export type ClientToServerMessage =
   | { type: 'player:state'; state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'> }
   | { type: 'dialogue:send'; id: string; characterId: CharacterId; text: string }
   | { type: 'dialogue:clear' }
-  | { type: 'flower:transfer'; id: string; toCharacterId: CharacterId; flowerType: FlowerType };
+  | { type: 'flower:transfer'; id: string; toCharacterId: CharacterId; flowerType: FlowerType }
+  | { type: 'radio:sync'; state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'> };
 
 export type ServerToClientMessage =
   | { type: 'room:state'; room: RoomSnapshot }
@@ -67,4 +85,5 @@ export type ServerToClientMessage =
   | { type: 'dialogue:message'; message: DialogueMessage }
   | { type: 'dialogue:cleared' }
   | { type: 'flower:transferred'; transfer: FlowerTransferEvent }
-  | { type: 'flower:transfer_rejected'; id: string; reason: string };
+  | { type: 'flower:transfer_rejected'; id: string; reason: string }
+  | { type: 'radio:state'; state: RadioSyncState };

@@ -4,6 +4,7 @@ import type {
   ConnectionStatus,
   DialogueMessage,
   FlowerTransferEvent,
+  RadioSyncState,
   RemotePlayerState,
   RoomSnapshot,
 } from './types';
@@ -21,6 +22,7 @@ export interface MultiplayerCallbacks {
   onDialogueCleared?: () => void;
   onFlowerTransferred?: (transfer: FlowerTransferEvent) => void;
   onFlowerTransferRejected?: (id: string, reason: string) => void;
+  onRadioState?: (state: RadioSyncState) => void;
 }
 
 export function sanitizeRoomId(raw: string | null | undefined): string {
@@ -113,5 +115,11 @@ export class MultiplayerClient {
     flowerType: FlowerType,
   ): void {
     this.peer?.sendAction({ type: 'flower:transfer', id, toCharacterId, flowerType });
+  }
+
+  public sendRadioState(
+    state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'>,
+  ): void {
+    this.peer?.sendAction({ type: 'radio:sync', state });
   }
 }

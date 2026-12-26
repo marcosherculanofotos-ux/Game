@@ -44,6 +44,7 @@ import type {
   ConnectionStatus,
   DialogueMessage,
   PlaySessionMode,
+  RadioSyncState,
   RemotePlayerState,
   RoomSnapshot,
 } from './game/multiplayer/types';
@@ -123,6 +124,7 @@ export default function App() {
   const [crateOpen, setCrateOpen] = useState(false);
   const [radioOpen, setRadioOpen] = useState(false);
   const [radioPlaying, setRadioPlaying] = useState(false);
+  const [remoteRadioState, setRemoteRadioState] = useState<RadioSyncState | null>(null);
   const [extrasOpen, setExtrasOpen] = useState(false);
   const { isFullscreen, verticalMode, toggleFullscreen, toggleVerticalFullscreen } =
     useFullscreen();
@@ -188,6 +190,15 @@ export default function App() {
     setRadioPlaying(playing);
     engineRef.current?.setRadioPlaying(playing);
   }, []);
+
+  const handleLocalRadioSync = useCallback(
+    (state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'>) => {
+      if (playModeRef.current === 'multiplayer') {
+        mpClientRef.current?.sendRadioState(state);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     engineRef.current?.setInputBlocked(commandsOpen || crateOpen || radioOpen);
@@ -257,17 +268,39 @@ export default function App() {
       assignedSlotRef.current = room.assignedSlot;
     }
 
-    // Sincroniza histórico existente na sala sem disparar balões antigos
+    // Sincroniza rádio da sala para quem acabou de entrar ou reconectou
+    if (room.radioState) {
+      setRemoteRadioState((prev) =>
+        !prev || room.radioState!.updatedAt > prev.updatedAt ? room.radioState! : prev,
+      );
+    }
+
+    // Sincroniza histórico existente; dispara balão se a mensagem acabou de chegar
     if (Array.isArray(room.dialogueHistory)) {
       const fresh = room.dialogueHistory.filter((m) => !seenDialogueIdsRef.current.has(m.id));
       if (fresh.length > 0) {
+        const now = Date.now();
+        const older: DialogueMessage[] = [];
+        const recent: DialogueMessage[] = [];
         for (const m of fresh) {
-          seenDialogueIdsRef.current.add(m.id);
+          if (modeRef.current === 'PLAYING' && now - m.timestamp < 10_000) {
+            recent.push(m);
+          } else {
+            older.push(m);
+          }
         }
-        setDialogueHistory((prev) => {
-          const merged = [...prev, ...fresh].sort((a, b) => a.timestamp - b.timestamp);
-          return merged.length > 200 ? merged.slice(merged.length - 200) : merged;
-        });
+        if (older.length > 0) {
+          for (const m of older) {
+            seenDialogueIdsRef.current.add(m.id);
+          }
+          setDialogueHistory((prev) => {
+            const merged = [...prev, ...older].sort((a, b) => a.timestamp - b.timestamp);
+            return merged.length > 200 ? merged.slice(merged.length - 200) : merged;
+          });
+        }
+        for (const m of recent.sort((a, b) => a.timestamp - b.timestamp)) {
+          pushDialogueMessage(m);
+        }
       }
     }
 
@@ -297,7 +330,7 @@ export default function App() {
       setRemoteConnected(false);
       setNearRemotePlayer(false);
     }
-  }, []);
+  }, [pushDialogueMessage]);
 
   // Ciclo de vida do cliente Multiplayer
   useEffect(() => {
@@ -308,6 +341,7 @@ export default function App() {
       mpClientRef.current = null;
       engineRef.current?.setRemotePlayer(null);
       setRemoteConnected(false);
+      setRemoteRadioState(null);
       setConnectionStatus('disconnected');
       setOccupiedSlots({ marcos: false, noy: false });
       setSlotError(null);
@@ -414,6 +448,9 @@ export default function App() {
         onFlowerTransferRejected: (_id, reason) => {
           engineRef.current?.showInfoPopup(reason, '#fca5a5');
         },
+        onRadioState: (state) => {
+          setRemoteRadioState(state);
+        },
       });
       mpClientRef.current = client;
       client.connect(cleanedRoom);
@@ -510,15 +547,20 @@ export default function App() {
     (speaker: CharacterId, rawText: string) => {
       const trimmed = rawText.trim().slice(0, 240);
       if (!trimmed) return;
+      const effectiveSpeaker: CharacterId =
+        playModeRef.current === 'multiplayer'
+          ? (assignedSlotRef.current ?? characterIdRef.current)
+          : speaker;
       const msg: DialogueMessage = {
         id: createDialogueId(),
-        characterId: speaker,
+        characterId: effectiveSpeaker,
         text: trimmed,
         timestamp: Date.now(),
       };
-      // Exibe imediatamente no cliente local (deduplicado via seenDialogueIdsRef quando o servidor retransmitir)
+      // Exibe imediatamente no cliente local (deduplicado via seenDialogueIdsRef quando retransmitido)
       pushDialogueMessage(msg);
-      if (playModeRef.current === 'multiplayer' && mpClientRef.current?.isConnected()) {
+      // Sempre envia/enfileira no cliente multiplayer mesmo em reconexões curtas
+      if (playModeRef.current === 'multiplayer' && mpClientRef.current) {
         mpClientRef.current.sendDialogue(msg.id, msg.characterId, msg.text);
       }
     },
@@ -535,7 +577,7 @@ export default function App() {
 
   const handleClearDialogue = useCallback(() => {
     clearDialogueLocal();
-    if (playModeRef.current === 'multiplayer' && mpClientRef.current?.isConnected()) {
+    if (playModeRef.current === 'multiplayer' && mpClientRef.current) {
       mpClientRef.current.clearDialogue();
     }
   }, [clearDialogueLocal]);
@@ -665,6 +707,9 @@ export default function App() {
           },
           onFlowerTransferRejected: (_id, reason) => {
             engineRef.current?.showInfoPopup(reason, '#fca5a5');
+          },
+          onRadioState: (state) => {
+            setRemoteRadioState(state);
           },
         });
         mpClientRef.current = instantClient;
@@ -1367,6 +1412,8 @@ export default function App() {
       {mode !== 'TITLE_MENU' && (
         <RadioModal
           isOpen={radioOpen}
+          remoteRadioState={playMode === 'multiplayer' ? remoteRadioState : null}
+          onLocalRadioSync={handleLocalRadioSync}
           onOpen={() => {
             setCommandsOpen(false);
             setCrateOpen(false);

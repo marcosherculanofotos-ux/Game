@@ -5,6 +5,7 @@ import type {
   ClientToServerMessage,
   DialogueMessage,
   FlowerTransferEvent,
+  RadioSyncState,
   RemotePlayerState,
   RoomSnapshot,
   ServerToClientMessage,
@@ -34,6 +35,7 @@ interface HostPeerSlot {
   key: string;
   conn: DataConnection | null; // null = o próprio Host local
   characterId: CharacterId | null;
+  createdAt: number;
   lastSeenAt: number;
 }
 
@@ -62,6 +64,7 @@ export class PeerRoomTransport {
   private claimedCharacter: CharacterId | null = null;
   private pendingClaim: { characterId: CharacterId; initialState?: LocalStatePayload } | null = null;
   private pendingLocalState: LocalStatePayload | null = null;
+  private pendingOutgoing: ClientToServerMessage[] = [];
   private lastSendAt = 0;
   private lastStateSignature = '';
   private pageHideBound = () => {
@@ -75,6 +78,7 @@ export class PeerRoomTransport {
   private hostDialogue: DialogueMessage[] = [];
   private hostSeenDialogue = new Set<string>();
   private hostSeenTransfers = new Set<string>();
+  private hostRadioState: RadioSyncState | null = null;
 
   constructor(callbacks: MultiplayerCallbacks) {
     this.callbacks = callbacks;
@@ -106,6 +110,7 @@ export class PeerRoomTransport {
     this.claimedCharacter = null;
     this.pendingClaim = null;
     this.pendingLocalState = null;
+    this.pendingOutgoing = [];
     if (typeof window !== 'undefined') {
       window.removeEventListener('pagehide', this.pageHideBound);
     }
@@ -138,7 +143,32 @@ export class PeerRoomTransport {
     }
 
     if (this.guestConn && this.guestConn.open) {
-      this.guestConn.send(msg);
+      try {
+        this.guestConn.send(msg);
+        return;
+      } catch {
+        // Reenfileira abaixo se o canal caiu exatamente neste instante
+      }
+    }
+
+    // Fila de reenvio para falas, rádio e transferências não se perderem em reconexões curtas
+    if (
+      msg.type === 'dialogue:send' ||
+      msg.type === 'dialogue:clear' ||
+      msg.type === 'flower:transfer' ||
+      msg.type === 'radio:sync'
+    ) {
+      if (msg.type === 'radio:sync') {
+        this.pendingOutgoing = this.pendingOutgoing.filter((q) => q.type !== 'radio:sync');
+      } else if (msg.type === 'dialogue:clear') {
+        this.pendingOutgoing = this.pendingOutgoing.filter(
+          (q) => q.type !== 'dialogue:send' && q.type !== 'dialogue:clear',
+        );
+      }
+      this.pendingOutgoing.push(msg);
+      if (this.pendingOutgoing.length > 30) {
+        this.pendingOutgoing.shift();
+      }
     }
   }
 
@@ -149,7 +179,7 @@ export class PeerRoomTransport {
 
     const now = performance.now();
     const signature = `${Math.round(state.x)}|${Math.round(state.y)}|${Math.round(state.z)}|${state.facing}|${state.animState}|${state.activeAction ?? ''}|${state.frameSrc}|${state.flipX ? 1 : 0}|${state.isSwimming ? 1 : 0}|${state.heldBouquet ?? ''}|${state.isSeated ? 1 : 0}`;
-    if (signature === this.lastStateSignature && now - this.lastSendAt < 180) {
+    if (signature === this.lastStateSignature && now - this.lastSendAt < 450) {
       return;
     }
     if (
@@ -166,7 +196,11 @@ export class PeerRoomTransport {
     if (this.isHost) {
       this.handleHostMessage('__host__', msg);
     } else if (this.guestConn && this.guestConn.open) {
-      this.guestConn.send(msg);
+      try {
+        this.guestConn.send(msg);
+      } catch {
+        // Sem ação — próximo frame reenvia
+      }
     }
   }
 
@@ -178,6 +212,7 @@ export class PeerRoomTransport {
     this.hostDialogue = [];
     this.hostSeenDialogue.clear();
     this.hostSeenTransfers.clear();
+    this.hostRadioState = null;
   }
 
   private createPeer(id?: string): Peer {
@@ -226,11 +261,13 @@ export class PeerRoomTransport {
       }
       this.isHost = true;
       this.connected = true;
+      const now = Date.now();
       this.hostPeers.set('__host__', {
         key: '__host__',
         conn: null,
         characterId: null,
-        lastSeenAt: Date.now(),
+        createdAt: now,
+        lastSeenAt: now,
       });
       this.callbacks.onStatusChange?.('connected');
       this.callbacks.onRoomState?.(this.buildHostSnapshot('__host__'));
@@ -288,11 +325,21 @@ export class PeerRoomTransport {
 
   private attachGuestConnectionToHost(seq: number, conn: DataConnection): void {
     const key = conn.peer || `guest_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const existing = this.hostPeers.get(key);
+    if (existing?.conn && existing.conn !== conn) {
+      try {
+        existing.conn.close();
+      } catch {
+        // Sem ação
+      }
+    }
+    const now = Date.now();
     const slot: HostPeerSlot = {
       key,
       conn,
-      characterId: null,
-      lastSeenAt: Date.now(),
+      characterId: existing?.characterId ?? null,
+      createdAt: now,
+      lastSeenAt: now,
     };
     this.hostPeers.set(key, slot);
 
@@ -361,11 +408,11 @@ export class PeerRoomTransport {
       const openTimeout = window.setTimeout(() => {
         if (this.destroyed || seq !== this.sessionSeq) return;
         if (!conn.open) {
-          // Se o Host antigo acabou de fechar a aba, tenta virar o novo Host rapidamente!
+          // Dá tempo real para ICE/STUN em celular antes de tentar assumir como Host
           this.teardownPeer();
           this.attemptHost(seq);
         }
-      }, 2500);
+      }, 6000);
 
       conn.on('open', () => {
         window.clearTimeout(openTimeout);
@@ -392,6 +439,18 @@ export class PeerRoomTransport {
             characterId: this.claimedCharacter,
             initialState: this.pendingLocalState ?? undefined,
           });
+        }
+
+        if (this.pendingOutgoing.length > 0) {
+          const queue = [...this.pendingOutgoing];
+          this.pendingOutgoing = [];
+          for (const queued of queue) {
+            try {
+              conn.send(queued);
+            } catch {
+              this.pendingOutgoing.push(queued);
+            }
+          }
         }
       });
 
@@ -464,6 +523,7 @@ export class PeerRoomTransport {
       },
       dialogueHistory: this.hostDialogue,
       assignedSlot: slot?.characterId ?? null,
+      radioState: this.hostRadioState,
     };
   }
 
@@ -624,6 +684,27 @@ export class PeerRoomTransport {
         timestamp: Date.now(),
       };
       this.broadcastFromHost({ type: 'flower:transferred', transfer });
+      return;
+    }
+
+    if (msg.type === 'radio:sync') {
+      const updatedBy: CharacterId =
+        peerSlot.characterId ?? this.claimedCharacter ?? 'marcos';
+      const state: RadioSyncState = {
+        activeSlot: msg.state.activeSlot,
+        videoId: msg.state.videoId,
+        url: msg.state.url,
+        isPlaying: Boolean(msg.state.isPlaying),
+        slots: msg.state.slots.slice(0, 3).map((s, idx) => ({
+          id: s.id ?? idx,
+          url: String(s.url ?? '').slice(0, 500),
+          label: String(s.label ?? `Música ${idx + 1}`).slice(0, 40),
+        })),
+        updatedAt: Date.now(),
+        updatedBy,
+      };
+      this.hostRadioState = state;
+      this.broadcastFromHost({ type: 'radio:state', state }, senderKey);
     }
   }
 
@@ -692,6 +773,9 @@ export class PeerRoomTransport {
       case 'flower:transfer_rejected':
         this.callbacks.onFlowerTransferRejected?.(msg.id, msg.reason);
         break;
+      case 'radio:state':
+        this.callbacks.onRadioState?.(msg.state);
+        break;
     }
   }
 
@@ -713,7 +797,8 @@ export class PeerRoomTransport {
               // Caiu
             }
           }
-          if (!slot.conn?.open || now - slot.lastSeenAt > 15_000) {
+          const age = now - slot.createdAt;
+          if ((!slot.conn?.open && age >= 12_000) || now - slot.lastSeenAt > 35_000) {
             this.releaseHostSlot(key);
             this.hostPeers.delete(key);
             changed = true;
@@ -729,7 +814,7 @@ export class PeerRoomTransport {
           // Sem ação
         }
       }
-    }, 4500);
+    }, 3000);
   }
 
   private scheduleRetry(seq: number, delayMs: number): void {
