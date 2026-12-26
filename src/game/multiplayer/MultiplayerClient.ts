@@ -9,6 +9,7 @@ import type {
   RoomSnapshot,
   ServerToClientMessage,
 } from './types';
+import { PeerRoomTransport } from './PeerRoomTransport';
 
 export interface MultiplayerCallbacks {
   onStatusChange?: (status: ConnectionStatus) => void;
@@ -68,7 +69,8 @@ export class MultiplayerClient {
   private clientId = createClientId();
   private callbacks: MultiplayerCallbacks;
   private shouldReconnect = false;
-  private transport: 'none' | 'ws' | 'http' = 'none';
+  private transport: 'none' | 'ws' | 'http' | 'peer' = 'none';
+  private peerTransport: PeerRoomTransport | null = null;
   private httpConnected = false;
   private httpPollTimer: number | null = null;
   private httpSyncInFlight = false;
@@ -95,6 +97,9 @@ export class MultiplayerClient {
   }
 
   public isConnected(): boolean {
+    if (this.transport === 'peer') {
+      return this.peerTransport?.isConnected() ?? false;
+    }
     if (this.transport === 'ws') {
       return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
     }
@@ -111,10 +116,21 @@ export class MultiplayerClient {
     this.resetSyncTracking();
     this.clearTimers();
     this.closeSocket();
+    this.peerTransport?.disconnect();
+    this.peerTransport = null;
 
     if (typeof window !== 'undefined') {
       window.removeEventListener('pagehide', this.pageHideBound);
       window.addEventListener('pagehide', this.pageHideBound);
+    }
+
+    // Na Vercel (ex.: noymarcos.vercel.app) não há server.ts — vai direto para PeerJS P2P sem 404!
+    if (
+      typeof window !== 'undefined' &&
+      /(^|\.)vercel\.app$/i.test(window.location.hostname)
+    ) {
+      this.startPeerTransport(this.sessionSeq);
+      return;
     }
 
     this.transport = 'http';
@@ -126,12 +142,14 @@ export class MultiplayerClient {
     // Tenta upgrade silencioso para WebSocket em segundo plano para latência mínima
     const seq = this.sessionSeq;
     this.wsUpgradeTimer = window.setTimeout(() => {
-      this.tryWebSocketUpgrade(seq);
+      if (this.transport === 'http') {
+        this.tryWebSocketUpgrade(seq);
+      }
     }, 350);
   }
 
   public disconnect(): void {
-    const hadSession = this.transport === 'http' && this.httpConnected;
+    const hadHttp = this.transport === 'http' && this.httpConnected;
     this.sessionSeq += 1;
     this.shouldReconnect = false;
     this.transport = 'none';
@@ -140,12 +158,14 @@ export class MultiplayerClient {
     this.pendingLocalState = null;
     this.clearTimers();
     this.closeSocket();
+    this.peerTransport?.disconnect();
+    this.peerTransport = null;
 
     if (typeof window !== 'undefined') {
       window.removeEventListener('pagehide', this.pageHideBound);
     }
 
-    if (hadSession) {
+    if (hadHttp) {
       this.sendLeaveBeacon();
     }
 
@@ -164,6 +184,10 @@ export class MultiplayerClient {
     if (initialState) {
       this.pendingLocalState = initialState;
     }
+    if (this.transport === 'peer' && this.peerTransport) {
+      this.peerTransport.sendAction({ type: 'slot:claim', characterId, initialState });
+      return;
+    }
     if (this.transport === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'slot:claim', characterId, initialState }));
       return;
@@ -181,6 +205,10 @@ export class MultiplayerClient {
   public sendPlayerState(state: LocalStatePayload): void {
     if (!this.claimedCharacter) return;
     this.pendingLocalState = state;
+    if (this.transport === 'peer' && this.peerTransport) {
+      this.peerTransport.sendPlayerState(state);
+      return;
+    }
     if (!this.isConnected()) return;
 
     if (this.transport === 'http') {
@@ -220,6 +248,26 @@ export class MultiplayerClient {
     flowerType: FlowerType,
   ): void {
     this.send({ type: 'flower:transfer', id, toCharacterId, flowerType });
+  }
+
+  private startPeerTransport(seq: number): void {
+    if (!this.shouldReconnect || seq !== this.sessionSeq) return;
+    this.clearTimers();
+    this.closeSocket();
+    this.httpConnected = false;
+    this.transport = 'peer';
+
+    const peer = new PeerRoomTransport(this.callbacks);
+    this.peerTransport = peer;
+    peer.connect(this.roomId);
+
+    if (this.claimedCharacter) {
+      peer.sendAction({
+        type: 'slot:claim',
+        characterId: this.claimedCharacter,
+        initialState: this.pendingLocalState ?? undefined,
+      });
+    }
   }
 
   private resetSyncTracking(): void {
@@ -333,18 +381,15 @@ export class MultiplayerClient {
 
       if (!response.ok) {
         if (response.status === 404 || response.status === 405) {
-          this.callbacks.onError?.(
-            'Servidor multiplayer indisponível neste link. Use o link publicado mais recente.',
-          );
+          this.startPeerTransport(seq);
+          return;
         }
         throw new Error(`HTTP ${response.status}`);
       }
       const contentType = response.headers.get('content-type') ?? '';
       if (!contentType.includes('application/json')) {
-        this.callbacks.onError?.(
-          'Servidor multiplayer indisponível neste link. Use o link publicado mais recente.',
-        );
-        throw new Error('Non-JSON response');
+        this.startPeerTransport(seq);
+        return;
       }
 
       const data = (await response.json()) as { ok?: boolean; room?: RoomSnapshot };
@@ -398,6 +443,10 @@ export class MultiplayerClient {
         }),
       });
       if (!response.ok) {
+        if (response.status === 404 || response.status === 405) {
+          this.startPeerTransport(seq);
+          return;
+        }
         if (action.type === 'slot:claim') {
           this.claimedCharacter = null;
           this.callbacks.onError?.('Não foi possível entrar na sala agora. Tente novamente.');
@@ -406,12 +455,7 @@ export class MultiplayerClient {
       }
       const contentType = response.headers.get('content-type') ?? '';
       if (!contentType.includes('application/json')) {
-        if (action.type === 'slot:claim') {
-          this.claimedCharacter = null;
-          this.callbacks.onError?.(
-            'Servidor multiplayer indisponível neste link. Use o link publicado mais recente.',
-          );
-        }
+        this.startPeerTransport(seq);
         return;
       }
       const data = (await response.json()) as {
@@ -536,6 +580,10 @@ export class MultiplayerClient {
   }
 
   private send(msg: ClientToServerMessage): void {
+    if (this.transport === 'peer' && this.peerTransport) {
+      this.peerTransport.sendAction(msg);
+      return;
+    }
     if (this.transport === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
       return;
