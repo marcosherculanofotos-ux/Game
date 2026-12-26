@@ -8,6 +8,8 @@ import type {
   RadioSyncState,
   RemotePlayerState,
   RoomSnapshot,
+  WorldActionEvent,
+  WorldActionPayload,
 } from './types';
 import { PeerRoomTransport } from './PeerRoomTransport';
 import { ServerRoomTransport } from './ServerRoomTransport';
@@ -25,6 +27,7 @@ export interface MultiplayerCallbacks {
   onFlowerTransferred?: (transfer: FlowerTransferEvent) => void;
   onFlowerTransferRejected?: (id: string, reason: string) => void;
   onRadioState?: (state: RadioSyncState) => void;
+  onWorldEvent?: (event: WorldActionEvent) => void;
 }
 
 const CLIENT_ID_STORAGE_KEY = 'nmv_mp_client_id';
@@ -73,7 +76,7 @@ interface ActiveTransport {
   connect(roomId: string): void;
   disconnect(): void;
   sendAction(msg: ClientToServerMessage): void;
-  sendPlayerState(state: LocalStatePayload): void;
+  sendPlayerState(state: LocalStatePayload, immediate?: boolean): void;
 }
 
 async function detectRoomBackend(roomId: string): Promise<boolean> {
@@ -188,8 +191,8 @@ export class MultiplayerClient {
     this.transport?.sendAction({ type: 'slot:release' });
   }
 
-  public sendPlayerState(state: LocalStatePayload): void {
-    this.transport?.sendPlayerState(state);
+  public sendPlayerState(state: LocalStatePayload, immediate = false): void {
+    this.transport?.sendPlayerState(state, immediate);
   }
 
   public sendDialogue(id: string, characterId: CharacterId, text: string): void {
@@ -212,6 +215,11 @@ export class MultiplayerClient {
     state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'>,
   ): void {
     this.sendOrQueue({ type: 'radio:sync', state });
+  }
+
+  public sendWorldAction(action: WorldActionPayload): void {
+    const id = `wld_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    this.sendOrQueue({ type: 'world:action', id, action });
   }
 
   private sendOrQueue(msg: ClientToServerMessage): void {

@@ -47,6 +47,8 @@ import type {
   RadioSyncState,
   RemotePlayerState,
   RoomSnapshot,
+  WorldActionEvent,
+  WorldActionPayload,
 } from './game/multiplayer/types';
 import type { CharacterActionId, CharacterId, GameMode, TelemetrySnapshot } from './game/types';
 import {
@@ -160,6 +162,8 @@ export default function App() {
   const bubbleTimersRef = useRef<Map<string, number>>(new Map());
   const seenDialogueIdsRef = useRef<Set<string>>(new Set());
   const seenTransferIdsRef = useRef<Set<string>>(new Set());
+  const seenWorldEventIdsRef = useRef<Set<string>>(new Set());
+  const lastWorldStateAtRef = useRef<number>(0);
   const copyTimerRef = useRef<number | null>(null);
   const joinTimerRef = useRef<number | null>(null);
   const assignedSlotRef = useRef<CharacterId | null>(null);
@@ -275,6 +279,12 @@ export default function App() {
       );
     }
 
+    // Sincroniza estado compartilhado da vila (horta, flores, cachorro, balanço e cadeiras)
+    if (room.worldState && room.worldState.updatedAt > lastWorldStateAtRef.current) {
+      lastWorldStateAtRef.current = room.worldState.updatedAt;
+      engineRef.current?.applySharedWorldSnapshot(room.worldState);
+    }
+
     // Sincroniza histórico existente; dispara balão se a mensagem acabou de chegar
     if (Array.isArray(room.dialogueHistory)) {
       const fresh = room.dialogueHistory.filter((m) => !seenDialogueIdsRef.current.has(m.id));
@@ -337,6 +347,8 @@ export default function App() {
     if (playMode !== 'multiplayer') {
       assignedSlotRef.current = null;
       isJoiningSlotRef.current = false;
+      lastWorldStateAtRef.current = 0;
+      seenWorldEventIdsRef.current.clear();
       mpClientRef.current?.disconnect();
       mpClientRef.current = null;
       engineRef.current?.setRemotePlayer(null);
@@ -390,12 +402,11 @@ export default function App() {
           characterIdRef.current = claimedId;
           setCharacterId(claimedId);
           engineRef.current?.setCharacter(claimedId, true);
-          engineRef.current?.setRemotePlayer(null);
           applyMode('PLAYING');
           syncRoomSnapshot(room);
           const snapshot = engineRef.current?.getLocalStateSnapshot();
           if (snapshot) {
-            client.sendPlayerState(snapshot);
+            client.sendPlayerState(snapshot, true);
           }
         },
         onSlotRejected: (_rejectedId, reason, room) => {
@@ -433,7 +444,7 @@ export default function App() {
           if (seenTransferIdsRef.current.size > 300) {
             seenTransferIdsRef.current.clear();
           }
-          const myId = characterIdRef.current;
+          const myId = assignedSlotRef.current ?? characterIdRef.current;
           if (transfer.fromCharacterId === myId) {
             const recipientName = CHARACTER_MAP[transfer.toCharacterId].name;
             engineRef.current?.consumeTransferredBouquet(transfer.flowerType, recipientName);
@@ -450,6 +461,14 @@ export default function App() {
         },
         onRadioState: (state) => {
           setRemoteRadioState(state);
+        },
+        onWorldEvent: (event: WorldActionEvent) => {
+          if (seenWorldEventIdsRef.current.has(event.id)) return;
+          if (seenWorldEventIdsRef.current.size > 400) {
+            seenWorldEventIdsRef.current.clear();
+          }
+          seenWorldEventIdsRef.current.add(event.id);
+          engineRef.current?.applyRemoteWorldAction(event);
         },
       });
       mpClientRef.current = client;
@@ -664,11 +683,10 @@ export default function App() {
             characterIdRef.current = claimedId;
             setCharacterId(claimedId);
             engineRef.current?.setCharacter(claimedId, true);
-            engineRef.current?.setRemotePlayer(null);
             applyMode('PLAYING');
             syncRoomSnapshot(room);
             const snap = engineRef.current?.getLocalStateSnapshot();
-            if (snap) instantClient.sendPlayerState(snap);
+            if (snap) instantClient.sendPlayerState(snap, true);
           },
           onSlotRejected: (_rejectedId, reason, room) => {
             if (joinTimerRef.current !== null) {
@@ -716,6 +734,14 @@ export default function App() {
           onRadioState: (state) => {
             setRemoteRadioState(state);
           },
+          onWorldEvent: (event: WorldActionEvent) => {
+            if (seenWorldEventIdsRef.current.has(event.id)) return;
+            if (seenWorldEventIdsRef.current.size > 400) {
+              seenWorldEventIdsRef.current.clear();
+            }
+            seenWorldEventIdsRef.current.add(event.id);
+            engineRef.current?.applyRemoteWorldAction(event);
+          },
         });
         mpClientRef.current = instantClient;
         instantClient.connect(cleanedRoom);
@@ -732,7 +758,7 @@ export default function App() {
         isJoiningSlotRef.current = false;
         setIsJoiningSlot(false);
         setSlotError('Demorou para conectar à sala. Confira a internet e tente novamente.');
-      }, 8000);
+      }, 14000);
       const snapshot = engineRef.current?.getLocalStateSnapshot();
       client.claimSlot(characterIdRef.current, snapshot);
       return;
@@ -902,13 +928,25 @@ export default function App() {
         setCrateOpen(false);
         setRadioOpen((prev) => !prev);
       },
-      onLocalStateSync: (state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'>) => {
+      onLocalStateSync: (
+        state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'>,
+        immediate?: boolean,
+      ) => {
         if (
           modeRef.current === 'PLAYING' &&
           playModeRef.current === 'multiplayer' &&
           assignedSlotRef.current !== null
         ) {
-          mpClientRef.current?.sendPlayerState(state);
+          mpClientRef.current?.sendPlayerState(state, immediate);
+        }
+      },
+      onLocalWorldAction: (action: WorldActionPayload) => {
+        if (
+          modeRef.current === 'PLAYING' &&
+          playModeRef.current === 'multiplayer' &&
+          assignedSlotRef.current !== null
+        ) {
+          mpClientRef.current?.sendWorldAction(action);
         }
       },
       onFlowerTransferRequest: (flowerType: FlowerType) => handleTransferBouquet(flowerType),

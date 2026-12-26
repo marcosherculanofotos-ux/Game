@@ -31,7 +31,10 @@ export function GameCanvas({ callbacks, onEngineReady }: GameCanvasProps) {
       onFlowerChange: (snapshot) => callbacksRef.current.onFlowerChange?.(snapshot),
       onCrateOpenRequest: () => callbacksRef.current.onCrateOpenRequest?.(),
       onDialogueToggle: () => callbacksRef.current.onDialogueToggle?.(),
-      onLocalStateSync: (state) => callbacksRef.current.onLocalStateSync?.(state),
+      onRadioToggle: () => callbacksRef.current.onRadioToggle?.(),
+      onLocalStateSync: (state, immediate) =>
+        callbacksRef.current.onLocalStateSync?.(state, immediate),
+      onLocalWorldAction: (action) => callbacksRef.current.onLocalWorldAction?.(action),
       onFlowerTransferRequest: (flowerType) => callbacksRef.current.onFlowerTransferRequest?.(flowerType),
       onNearRemotePlayerChange: (near) => callbacksRef.current.onNearRemotePlayerChange?.(near),
     });

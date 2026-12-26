@@ -2879,7 +2879,13 @@ export class GameRenderer {
     if (img && img.naturalWidth && img.naturalHeight) {
       const drawW = Math.round(img.naturalWidth * remote.scale);
       const drawH = Math.round(img.naturalHeight * remote.scale);
-      tagAnchorY = drawY - drawH - 8;
+      const isDancing = remote.activeAction === 'dance';
+      const beatPhase = worldTime * 8.4;
+      const danceHop = isDancing ? -Math.abs(Math.sin(beatPhase)) * 9.5 : 0;
+      const danceTilt = isDancing ? Math.sin(beatPhase * 0.5) * 0.14 : 0;
+      const danceFlip = isDancing ? Math.sin(beatPhase * 0.25) < 0 : remote.flipX;
+      const spriteDrawY = Math.round(drawY + danceHop);
+      tagAnchorY = spriteDrawY - drawH - 8;
 
       const isWading = remote.waterDepth > 0.02 && !remote.isSwimming && remote.z < 2;
       if (isWading) {
@@ -2890,29 +2896,30 @@ export class GameRenderer {
         const spriteY = -drawH + 2 + sinkPx;
 
         ctx.save();
-        ctx.translate(drawX, drawY);
+        ctx.translate(drawX, spriteDrawY);
         ctx.beginPath();
         ctx.rect(-drawW * 0.85, waterlineY, drawW * 1.7, sinkPx + 24);
         ctx.clip();
-        if (remote.flipX) ctx.scale(-1, 1);
+        if (danceFlip) ctx.scale(-1, 1);
         ctx.imageSmoothingEnabled = false;
         ctx.globalAlpha = 0.24;
         ctx.drawImage(img, spriteX, spriteY, drawW, drawH);
         ctx.restore();
 
         ctx.save();
-        ctx.translate(drawX, drawY);
+        ctx.translate(drawX, spriteDrawY);
         ctx.beginPath();
         ctx.rect(-drawW * 0.9, -drawH - 24, drawW * 1.8, drawH + 24 + waterlineY);
         ctx.clip();
-        if (remote.flipX) ctx.scale(-1, 1);
+        if (danceFlip) ctx.scale(-1, 1);
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(img, spriteX, spriteY, drawW, drawH);
         ctx.restore();
       } else {
         ctx.save();
-        ctx.translate(drawX, drawY);
-        if (remote.flipX) ctx.scale(-1, 1);
+        ctx.translate(drawX, spriteDrawY);
+        if (danceTilt !== 0) ctx.rotate(danceTilt);
+        if (danceFlip) ctx.scale(-1, 1);
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(img, Math.round(-drawW * 0.5), -drawH + 2, drawW, drawH);
         ctx.restore();
@@ -2920,8 +2927,14 @@ export class GameRenderer {
 
       if (remote.heldBouquet && !remote.isSwimming) {
         const bCanvas = getFlowerSprites(remote.heldBouquet).bouquet;
+        const isGifting = remote.activeAction === 'gift_giving';
+        const bx = isGifting
+          ? drawX + (remote.facing.includes('left') ? -24 : 24)
+          : drawX + (remote.facing.includes('left') ? -14 : 14);
+        const by = isGifting ? spriteDrawY - 38 : spriteDrawY - 30;
         ctx.save();
-        ctx.translate(drawX + (remote.facing.includes('left') ? -14 : 14), drawY - 30);
+        ctx.translate(bx, by);
+        ctx.rotate(remote.facing.includes('left') ? -0.18 : 0.18);
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(bCanvas, -14, -24, 28, 34);
         ctx.restore();

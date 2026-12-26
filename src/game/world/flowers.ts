@@ -436,6 +436,25 @@ export function consumeBouquetForTransfer(
   return null;
 }
 
+/**
+ * Entrega o buquê recebido diretamente na mão do destinatário.
+ * Se já estiver segurando outro buquê, guarda o anterior na mochila para não perder nada.
+ */
+export function receiveBouquetFromTransfer(
+  state: FlowerWorldState,
+  flowerType: FlowerType,
+): void {
+  if (state.heldBouquet && state.heldBouquet !== flowerType) {
+    state.bag[state.heldBouquet] += 1;
+  } else if (state.heldBouquet === flowerType) {
+    state.bag[flowerType] += 1;
+  }
+  state.heldBouquet = flowerType;
+  state.totalPicked += 1;
+  state.revision += 1;
+  saveFlowerState(state);
+}
+
 export function interactFlowerSpot(
   state: FlowerWorldState,
   garden: GardenState,

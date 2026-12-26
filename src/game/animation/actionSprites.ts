@@ -68,6 +68,7 @@ export const CHARACTER_ACTION_LIST: CharacterActionMeta[] = [
     description: 'Estende as mãos para entregar um presente',
     fps: 3.0,
     loop: true,
+    allowMove: true,
   },
   {
     id: 'knocking_on_door',

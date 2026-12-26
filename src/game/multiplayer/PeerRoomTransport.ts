@@ -9,6 +9,9 @@ import type {
   RemotePlayerState,
   RoomSnapshot,
   ServerToClientMessage,
+  SharedWorldState,
+  WorldActionEvent,
+  WorldActionPayload,
 } from './types';
 import { getOrCreateClientId, sanitizeRoomId, type MultiplayerCallbacks } from './MultiplayerClient';
 
@@ -16,13 +19,19 @@ const PEER_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.services.mozilla.com:3478' },
 ];
 
 const MAX_DIALOGUE_HISTORY = 200;
 const MAX_DIALOGUE_LENGTH = 240;
-const ROOM_ID_SLOTS = ['', '-2'] as const;
-const DISCONNECT_GRACE_MS = 4500;
+const WORLD_EVENT_TTL_MS = 30_000;
+const MAX_RECENT_WORLD_EVENTS = 40;
+const DISCONNECT_GRACE_MS = 5000;
+const STATUS_FLAP_GRACE_MS = 1800;
+const GUEST_CONNECT_TIMEOUT_MS = 12_000;
+const MAX_GUEST_CONN_RETRIES = 3;
 const VALID_CHARACTERS = new Set<CharacterId>(['marcos', 'noy']);
 
 type LocalStatePayload = Omit<RemotePlayerState, 'characterId' | 'updatedAt'>;
@@ -67,12 +76,13 @@ export class PeerRoomTransport {
   private connected = false;
   private destroyed = false;
   private sessionSeq = 0;
-  private roomSlotIndex = 0;
-  private guestOpenFailures = 0;
+  private guestConnRetries = 0;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private connectTimeoutTimer: number | null = null;
   private guestLeaveTimer: number | null = null;
+  private statusGraceTimer: number | null = null;
+  private lastReportedStatus: 'disconnected' | 'connecting' | 'connected' = 'disconnected';
   private claimedCharacter: CharacterId | null = null;
   private pendingClaim: { characterId: CharacterId; initialState?: LocalStatePayload } | null = null;
   private pendingLocalState: LocalStatePayload | null = null;
@@ -83,6 +93,8 @@ export class PeerRoomTransport {
   private lastSeenDialogueId: string | null = null;
   private lastSeenDialogueEpoch = 0;
   private lastSeenRadioAt = 0;
+  private lastSeenWorldAt = 0;
+  private lastSeenWorldEventId: string | null = null;
   private pageUnloadBound = () => {
     this.teardownPeer();
   };
@@ -93,9 +105,12 @@ export class PeerRoomTransport {
   private hostPlayers: Record<CharacterId, RemotePlayerState | null> = { marcos: null, noy: null };
   private hostDialogue: DialogueMessage[] = [];
   private hostDialogueEpoch = 0;
+  private hostRecentWorldEvents: WorldActionEvent[] = [];
   private hostSeenDialogue = new Set<string>();
   private hostSeenTransfers = new Set<string>();
+  private hostSeenWorldEvents = new Set<string>();
   private hostRadioState: RadioSyncState | null = null;
+  private hostWorldState: SharedWorldState | null = null;
 
   constructor(callbacks: MultiplayerCallbacks) {
     this.callbacks = callbacks;
@@ -110,8 +125,7 @@ export class PeerRoomTransport {
     this.clientId = getOrCreateClientId();
     this.destroyed = false;
     this.sessionSeq += 1;
-    this.roomSlotIndex = 0;
-    this.guestOpenFailures = 0;
+    this.guestConnRetries = 0;
     this.clearTimers();
     this.teardownPeer();
     this.resetHostState();
@@ -121,7 +135,7 @@ export class PeerRoomTransport {
       window.addEventListener('pagehide', this.pageUnloadBound);
       window.addEventListener('beforeunload', this.pageUnloadBound);
     }
-    this.callbacks.onStatusChange?.('connecting');
+    this.reportStatus('connecting', true);
     this.attemptHost(this.sessionSeq);
   }
 
@@ -137,6 +151,9 @@ export class PeerRoomTransport {
     this.lastSeenDialogueId = null;
     this.lastSeenDialogueEpoch = 0;
     this.lastSeenRadioAt = 0;
+    this.lastSeenWorldAt = 0;
+    this.lastSeenWorldEventId = null;
+    this.lastReportedStatus = 'disconnected';
     if (typeof window !== 'undefined') {
       window.removeEventListener('pagehide', this.pageUnloadBound);
       window.removeEventListener('beforeunload', this.pageUnloadBound);
@@ -144,6 +161,34 @@ export class PeerRoomTransport {
     this.clearTimers();
     this.teardownPeer();
     this.resetHostState();
+  }
+
+  private reportStatus(status: 'disconnected' | 'connecting' | 'connected', immediate = false): void {
+    if (this.statusGraceTimer !== null) {
+      window.clearTimeout(this.statusGraceTimer);
+      this.statusGraceTimer = null;
+    }
+    if (status === 'connected' || immediate) {
+      if (this.lastReportedStatus !== status) {
+        this.lastReportedStatus = status;
+        this.callbacks.onStatusChange?.(status);
+      }
+      return;
+    }
+    if (this.lastReportedStatus === 'connected' && status === 'connecting') {
+      this.statusGraceTimer = window.setTimeout(() => {
+        this.statusGraceTimer = null;
+        if (!this.destroyed && !this.connected && this.lastReportedStatus !== 'connecting') {
+          this.lastReportedStatus = 'connecting';
+          this.callbacks.onStatusChange?.('connecting');
+        }
+      }, STATUS_FLAP_GRACE_MS);
+      return;
+    }
+    if (this.lastReportedStatus !== status) {
+      this.lastReportedStatus = status;
+      this.callbacks.onStatusChange?.(status);
+    }
   }
 
   public sendAction(msg: ClientToServerMessage): void {
@@ -182,7 +227,8 @@ export class PeerRoomTransport {
       msg.type === 'dialogue:send' ||
       msg.type === 'dialogue:clear' ||
       msg.type === 'flower:transfer' ||
-      msg.type === 'radio:sync';
+      msg.type === 'radio:sync' ||
+      msg.type === 'world:action';
 
     // Mantém na fila até receber ACK (ou deduplica se for radio/clear)
     if (isReliableAction) {
@@ -207,7 +253,11 @@ export class PeerRoomTransport {
     if (this.guestConn && this.guestConn.open) {
       try {
         this.guestConn.send(msg);
-        if (msg.type === 'radio:sync' || msg.type === 'flower:transfer') {
+        if (
+          msg.type === 'radio:sync' ||
+          msg.type === 'flower:transfer' ||
+          msg.type === 'world:action'
+        ) {
           this.pendingOutgoing = this.pendingOutgoing.filter((q) => q !== msg);
         }
       } catch {
@@ -216,18 +266,19 @@ export class PeerRoomTransport {
     }
   }
 
-  public sendPlayerState(state: LocalStatePayload): void {
+  public sendPlayerState(state: LocalStatePayload, immediate = false): void {
     if (!this.claimedCharacter) return;
     this.pendingLocalState = state;
     if (!this.connected) return;
 
     const now = performance.now();
     const signature = `${Math.round(state.x)}|${Math.round(state.y)}|${Math.round(state.z)}|${state.facing}|${state.animState}|${state.activeAction ?? ''}|${state.frameSrc}|${state.flipX ? 1 : 0}|${state.isSwimming ? 1 : 0}|${state.heldBouquet ?? ''}|${state.isSeated ? 1 : 0}`;
-    if (signature === this.lastStateSignature && now - this.lastSendAt < 450) {
+    if (!immediate && signature === this.lastStateSignature && now - this.lastSendAt < 450) {
       return;
     }
     if (
-      now - this.lastSendAt < 50 &&
+      !immediate &&
+      now - this.lastSendAt < 45 &&
       state.activeAction === null &&
       Math.abs(state.vx) + Math.abs(state.vy) > 0
     ) {
@@ -260,15 +311,19 @@ export class PeerRoomTransport {
     this.hostPlayers = { marcos: null, noy: null };
     this.hostDialogue = [];
     this.hostDialogueEpoch = 0;
+    this.hostRecentWorldEvents = [];
     this.hostSeenDialogue.clear();
     this.hostSeenTransfers.clear();
+    this.hostSeenWorldEvents.clear();
     this.hostRadioState = null;
+    this.hostWorldState = null;
   }
 
   private createPeer(id?: string): Peer {
     const config: RTCConfiguration = {
       iceServers: PEER_ICE_SERVERS,
-      iceCandidatePoolSize: 2,
+      iceCandidatePoolSize: 3,
+      iceTransportPolicy: 'all',
     };
     if (id) {
       return new Peer(id, { config, debug: 0 });
@@ -277,8 +332,7 @@ export class PeerRoomTransport {
   }
 
   private getCurrentHostPeerId(): string {
-    const suffix = ROOM_ID_SLOTS[this.roomSlotIndex] ?? '';
-    return buildHostPeerId(this.roomId, suffix);
+    return buildHostPeerId(this.roomId, '');
   }
 
   /**
@@ -303,8 +357,8 @@ export class PeerRoomTransport {
     this.connectTimeoutTimer = window.setTimeout(() => {
       if (this.destroyed || seq !== this.sessionSeq || this.connected || switchedToGuest) return;
       this.teardownPeer();
-      this.scheduleRetry(seq, 800);
-    }, 5500);
+      this.scheduleRetry(seq, 900);
+    }, 8000);
 
     peer.on('open', () => {
       this.clearConnectTimeout();
@@ -312,7 +366,7 @@ export class PeerRoomTransport {
         this.safeDestroyPeer(peer);
         return;
       }
-      this.guestOpenFailures = 0;
+      this.guestConnRetries = 0;
       this.isHost = true;
       this.connected = true;
       const now = Date.now();
@@ -325,7 +379,7 @@ export class PeerRoomTransport {
         lastSeenAt: now,
         leaveTimer: null,
       });
-      this.callbacks.onStatusChange?.('connected');
+      this.reportStatus('connected');
       this.callbacks.onRoomState?.(this.buildHostSnapshot('__host__'));
       this.startHeartbeat(seq);
 
@@ -485,121 +539,32 @@ export class PeerRoomTransport {
       return;
     }
     this.peer = peer;
+    this.guestConnRetries = 0;
 
     this.clearConnectTimeout();
     this.connectTimeoutTimer = window.setTimeout(() => {
       if (this.destroyed || seq !== this.sessionSeq || this.connected) return;
-      this.handleGuestOpenFailure(seq);
-    }, 6500);
+      this.teardownPeer();
+      this.scheduleRetry(seq, 900);
+    }, GUEST_CONNECT_TIMEOUT_MS);
 
     peer.on('open', () => {
       if (this.destroyed || seq !== this.sessionSeq) {
         this.safeDestroyPeer(peer);
         return;
       }
-      const conn = peer.connect(hostId, { reliable: true, serialization: 'json' });
-      this.guestConn = conn;
-
-      this.clearConnectTimeout();
-      this.connectTimeoutTimer = window.setTimeout(() => {
-        if (this.destroyed || seq !== this.sessionSeq) return;
-        if (!conn.open) {
-          this.handleGuestOpenFailure(seq);
-        }
-      }, 5500);
-
-      conn.on('open', () => {
-        this.clearConnectTimeout();
-        if (this.destroyed || seq !== this.sessionSeq) {
-          conn.close();
-          return;
-        }
-        if (this.guestLeaveTimer !== null) {
-          window.clearTimeout(this.guestLeaveTimer);
-          this.guestLeaveTimer = null;
-        }
-        this.guestOpenFailures = 0;
-        this.isHost = false;
-        this.connected = true;
-        this.callbacks.onStatusChange?.('connected');
-        this.startHeartbeat(seq);
-
-        if (this.pendingClaim) {
-          const claim = this.pendingClaim;
-          this.pendingClaim = null;
-          conn.send({
-            type: 'slot:claim',
-            characterId: claim.characterId,
-            clientId: this.clientId,
-            initialState: claim.initialState,
-          });
-        } else if (this.claimedCharacter) {
-          conn.send({
-            type: 'slot:claim',
-            characterId: this.claimedCharacter,
-            clientId: this.clientId,
-            initialState: this.pendingLocalState ?? undefined,
-          });
-        }
-
-        // Reenvia mensagens e ações que ficaram na fila durante a reconexão
-        this.flushPendingOutgoing(conn);
-      });
-
-      conn.on('data', (raw) => {
-        if (this.destroyed || seq !== this.sessionSeq) return;
-        if (!raw || typeof raw !== 'object') return;
-        const msg = raw as ServerToClientMessage | { type: 'pong' } | { type: 'ping' };
-        if (msg.type === 'ping') {
-          try {
-            if (conn.open) conn.send({ type: 'pong' });
-          } catch {
-            // Sem ação
-          }
-          return;
-        }
-        if (msg.type === 'pong') return;
-        this.deliverServerMessage(msg);
-      });
-
-      conn.on('close', () => {
-        this.clearConnectTimeout();
-        if (this.destroyed || seq !== this.sessionSeq) return;
-        const wasConnected = this.connected;
-        this.connected = false;
-        this.guestConn = null;
-        if (wasConnected) {
-          this.callbacks.onStatusChange?.('connecting');
-          // Aguarda um pouco antes de esconder o outro personagem para evitar piscar
-          if (this.guestLeaveTimer !== null) {
-            window.clearTimeout(this.guestLeaveTimer);
-          }
-          this.guestLeaveTimer = window.setTimeout(() => {
-            this.guestLeaveTimer = null;
-            if (!this.connected && this.claimedCharacter) {
-              const other: CharacterId = this.claimedCharacter === 'marcos' ? 'noy' : 'marcos';
-              this.callbacks.onRemotePlayerLeft?.(other);
-            }
-          }, DISCONNECT_GRACE_MS);
-        }
-        this.scheduleRetry(seq, 650);
-      });
-
-      conn.on('error', () => {
-        this.clearConnectTimeout();
-        if (this.destroyed || seq !== this.sessionSeq) return;
-        if (!this.connected) {
-          this.handleGuestOpenFailure(seq);
-        }
-      });
+      this.openGuestDataConnection(seq, peer, hostId);
     });
 
     peer.on('disconnected', () => {
       if (this.destroyed || seq !== this.sessionSeq) return;
+      // Mantém DataConnection ativa enquanto reconecta silenciosamente à sinalização
       try {
         peer.reconnect();
       } catch {
-        this.scheduleRetry(seq, 1200);
+        if (!this.connected) {
+          this.scheduleRetry(seq, 1200);
+        }
       }
     });
 
@@ -607,27 +572,139 @@ export class PeerRoomTransport {
       this.clearConnectTimeout();
       if (this.destroyed || seq !== this.sessionSeq) return;
       if (err.type === 'peer-unavailable') {
-        // O Host saiu entre as tentativas — volta a tentar assumir como Host!
+        // O Host saiu de verdade — volta a tentar assumir como Host da mesma sala!
         this.teardownPeer();
-        this.scheduleRetry(seq, 350);
+        this.scheduleRetry(seq, 450);
         return;
       }
       if (!this.connected) {
-        this.handleGuestOpenFailure(seq);
+        this.retryGuestOnSamePeer(seq, peer, hostId);
       }
     });
   }
 
-  private handleGuestOpenFailure(seq: number): void {
-    this.guestOpenFailures += 1;
-    // Se o ID principal ficou preso no servidor PeerJS (ex: após recarregar a aba),
-    // alterna para a sala reserva `-2` na 2ª falha consecutiva.
-    if (this.guestOpenFailures >= 2) {
-      this.guestOpenFailures = 0;
-      this.roomSlotIndex = (this.roomSlotIndex + 1) % ROOM_ID_SLOTS.length;
+  private openGuestDataConnection(seq: number, peer: Peer, hostId: string): void {
+    if (this.destroyed || seq !== this.sessionSeq || this.peer !== peer) return;
+    if (this.guestConn) {
+      try {
+        this.guestConn.close();
+      } catch {
+        // Sem ação
+      }
+      this.guestConn = null;
     }
+
+    const conn = peer.connect(hostId, { reliable: true, serialization: 'json' });
+    this.guestConn = conn;
+
+    this.clearConnectTimeout();
+    this.connectTimeoutTimer = window.setTimeout(() => {
+      if (this.destroyed || seq !== this.sessionSeq || this.guestConn !== conn) return;
+      if (!conn.open) {
+        this.retryGuestOnSamePeer(seq, peer, hostId);
+      }
+    }, GUEST_CONNECT_TIMEOUT_MS);
+
+    conn.on('open', () => {
+      this.clearConnectTimeout();
+      if (this.destroyed || seq !== this.sessionSeq || this.guestConn !== conn) {
+        conn.close();
+        return;
+      }
+      if (this.guestLeaveTimer !== null) {
+        window.clearTimeout(this.guestLeaveTimer);
+        this.guestLeaveTimer = null;
+      }
+      this.guestConnRetries = 0;
+      this.isHost = false;
+      this.connected = true;
+      this.reportStatus('connected');
+      this.startHeartbeat(seq);
+
+      if (this.pendingClaim) {
+        const claim = this.pendingClaim;
+        this.pendingClaim = null;
+        conn.send({
+          type: 'slot:claim',
+          characterId: claim.characterId,
+          clientId: this.clientId,
+          initialState: claim.initialState,
+        });
+      } else if (this.claimedCharacter) {
+        conn.send({
+          type: 'slot:claim',
+          characterId: this.claimedCharacter,
+          clientId: this.clientId,
+          initialState: this.pendingLocalState ?? undefined,
+        });
+      }
+
+      // Reenvia mensagens e ações que ficaram na fila durante a reconexão
+      this.flushPendingOutgoing(conn);
+    });
+
+    conn.on('data', (raw) => {
+      if (this.destroyed || seq !== this.sessionSeq || this.guestConn !== conn) return;
+      if (!raw || typeof raw !== 'object') return;
+      const msg = raw as ServerToClientMessage | { type: 'pong' } | { type: 'ping' };
+      if (msg.type === 'ping') {
+        try {
+          if (conn.open) conn.send({ type: 'pong' });
+        } catch {
+          // Sem ação
+        }
+        return;
+      }
+      if (msg.type === 'pong') return;
+      this.deliverServerMessage(msg);
+    });
+
+    conn.on('close', () => {
+      this.clearConnectTimeout();
+      if (this.destroyed || seq !== this.sessionSeq || this.guestConn !== conn) return;
+      const wasConnected = this.connected;
+      this.connected = false;
+      this.guestConn = null;
+      if (wasConnected) {
+        // Tolerância de 1.8s antes de mostrar 'Conectando...' evita alternância na tela
+        this.reportStatus('connecting');
+        if (this.guestLeaveTimer !== null) {
+          window.clearTimeout(this.guestLeaveTimer);
+        }
+        this.guestLeaveTimer = window.setTimeout(() => {
+          this.guestLeaveTimer = null;
+          if (!this.connected && this.claimedCharacter) {
+            const other: CharacterId = this.claimedCharacter === 'marcos' ? 'noy' : 'marcos';
+            this.callbacks.onRemotePlayerLeft?.(other);
+          }
+        }, DISCONNECT_GRACE_MS);
+      }
+      this.retryGuestOnSamePeer(seq, peer, hostId);
+    });
+
+    conn.on('error', () => {
+      this.clearConnectTimeout();
+      if (this.destroyed || seq !== this.sessionSeq || this.guestConn !== conn) return;
+      if (!this.connected) {
+        this.retryGuestOnSamePeer(seq, peer, hostId);
+      }
+    });
+  }
+
+  private retryGuestOnSamePeer(seq: number, peer: Peer, hostId: string): void {
+    if (this.destroyed || seq !== this.sessionSeq) return;
+    if (this.peer === peer && !peer.destroyed && !peer.disconnected && this.guestConnRetries < MAX_GUEST_CONN_RETRIES) {
+      this.guestConnRetries += 1;
+      this.clearConnectTimeout();
+      this.connectTimeoutTimer = window.setTimeout(() => {
+        if (this.destroyed || seq !== this.sessionSeq || this.connected) return;
+        this.openGuestDataConnection(seq, peer, hostId);
+      }, 900);
+      return;
+    }
+    this.guestConnRetries = 0;
     this.teardownPeer();
-    this.scheduleRetry(seq, 700);
+    this.scheduleRetry(seq, 800);
   }
 
   private flushPendingOutgoing(conn: DataConnection): void {
@@ -645,7 +722,15 @@ export class PeerRoomTransport {
     }
   }
 
+  private pruneHostWorldEvents(): void {
+    const cutoff = Date.now() - WORLD_EVENT_TTL_MS;
+    if (this.hostRecentWorldEvents.length > 0 && this.hostRecentWorldEvents[0].timestamp < cutoff) {
+      this.hostRecentWorldEvents = this.hostRecentWorldEvents.filter((e) => e.timestamp >= cutoff);
+    }
+  }
+
   private buildHostSnapshot(forKey: string): RoomSnapshot {
+    this.pruneHostWorldEvents();
     const slot = this.hostPeers.get(forKey);
     return {
       roomId: this.roomId,
@@ -659,9 +744,87 @@ export class PeerRoomTransport {
       },
       dialogueHistory: this.hostDialogue,
       dialogueEpoch: this.hostDialogueEpoch,
+      recentWorldEvents: this.hostRecentWorldEvents,
       assignedSlot: slot?.characterId ?? null,
       radioState: this.hostRadioState,
+      worldState: this.hostWorldState,
     };
+  }
+
+  private ensureHostWorldState(): SharedWorldState {
+    if (!this.hostWorldState) {
+      this.hostWorldState = {
+        plots: [],
+        placedFlowers: { breakfast_table: null, picnic_blanket: null },
+        bushCooldowns: {},
+        dogTargetCharacterId: null,
+        swingOccupiedBy: null,
+        chairsOccupiedBy: { left: null, right: null },
+        updatedAt: Date.now(),
+      };
+    }
+    return this.hostWorldState;
+  }
+
+  private applyWorldActionToHostState(byCharacterId: CharacterId, act: WorldActionPayload): void {
+    if (act.kind === 'player:action') return;
+    const ws = this.ensureHostWorldState();
+    ws.updatedAt = Date.now();
+    switch (act.kind) {
+      case 'garden:plant': {
+        const idx = ws.plots.findIndex((p) => p.id === act.plotId);
+        const next = { id: act.plotId, crop: act.crop, stage: 0 as const, watered: false, growthProgress: 0 };
+        if (idx >= 0) ws.plots[idx] = next;
+        else ws.plots.push(next);
+        break;
+      }
+      case 'garden:water': {
+        let plot = ws.plots.find((p) => p.id === act.plotId);
+        if (!plot && act.crop) {
+          plot = { id: act.plotId, crop: act.crop, stage: act.stage ?? 0, watered: true, growthProgress: 0 };
+          ws.plots.push(plot);
+        } else if (plot) {
+          plot.watered = true;
+          if (!plot.crop && act.crop) plot.crop = act.crop;
+          if (typeof act.stage === 'number' && act.stage > plot.stage) plot.stage = act.stage;
+        }
+        break;
+      }
+      case 'garden:harvest':
+      case 'garden:remove': {
+        const idx = ws.plots.findIndex((p) => p.id === act.plotId);
+        const empty = { id: act.plotId, crop: null, stage: 0 as const, watered: false, growthProgress: 0 };
+        if (idx >= 0) ws.plots[idx] = empty;
+        else ws.plots.push(empty);
+        break;
+      }
+      case 'flower:pick_bush': {
+        ws.bushCooldowns[act.bushId] = 18;
+        break;
+      }
+      case 'flower:spot': {
+        ws.placedFlowers[act.spotId] = act.placedFlower;
+        break;
+      }
+      case 'dog:whistle': {
+        ws.dogTargetCharacterId = byCharacterId;
+        break;
+      }
+      case 'dog:send_home': {
+        ws.dogTargetCharacterId = null;
+        break;
+      }
+      case 'swing:state': {
+        ws.swingOccupiedBy = act.occupied ? byCharacterId : ws.swingOccupiedBy === byCharacterId ? null : ws.swingOccupiedBy;
+        break;
+      }
+      case 'chair:state': {
+        if (ws.chairsOccupiedBy.left === byCharacterId) ws.chairsOccupiedBy.left = null;
+        if (ws.chairsOccupiedBy.right === byCharacterId) ws.chairsOccupiedBy.right = null;
+        if (act.side) ws.chairsOccupiedBy[act.side] = byCharacterId;
+        break;
+      }
+    }
   }
 
   private releaseHostSlot(key: string): void {
@@ -880,6 +1043,30 @@ export class PeerRoomTransport {
       };
       this.hostRadioState = state;
       this.broadcastFromHost({ type: 'radio:state', state }, senderKey);
+      return;
+    }
+
+    if (msg.type === 'world:action') {
+      if (this.hostSeenWorldEvents.has(msg.id)) return;
+      if (this.hostSeenWorldEvents.size > 400) {
+        this.hostSeenWorldEvents.clear();
+      }
+      this.hostSeenWorldEvents.add(msg.id);
+      const byCharacterId: CharacterId =
+        peerSlot.characterId ?? this.claimedCharacter ?? 'marcos';
+      this.applyWorldActionToHostState(byCharacterId, msg.action);
+      const event: WorldActionEvent = {
+        id: msg.id,
+        byCharacterId,
+        timestamp: Date.now(),
+        action: msg.action,
+      };
+      this.pruneHostWorldEvents();
+      this.hostRecentWorldEvents.push(event);
+      if (this.hostRecentWorldEvents.length > MAX_RECENT_WORLD_EVENTS) {
+        this.hostRecentWorldEvents.shift();
+      }
+      this.broadcastFromHost({ type: 'world:event', event }, senderKey);
     }
   }
 
@@ -924,6 +1111,21 @@ export class PeerRoomTransport {
     }
     if (room.radioState && room.radioState.updatedAt > this.lastSeenRadioAt) {
       this.lastSeenRadioAt = room.radioState.updatedAt;
+    }
+    if (room.worldState && room.worldState.updatedAt > this.lastSeenWorldAt) {
+      this.lastSeenWorldAt = room.worldState.updatedAt;
+    }
+    if (Array.isArray(room.recentWorldEvents) && room.recentWorldEvents.length > 0) {
+      const latest = room.recentWorldEvents[room.recentWorldEvents.length - 1];
+      this.lastSeenWorldEventId = latest.id;
+      const myChar = room.assignedSlot ?? this.claimedCharacter;
+      for (const ev of room.recentWorldEvents) {
+        if (myChar && ev.byCharacterId === myChar) continue;
+        if (ev.timestamp > this.lastSeenWorldAt) {
+          this.lastSeenWorldAt = ev.timestamp;
+        }
+        this.callbacks.onWorldEvent?.(ev);
+      }
     }
     // Remove da fila mensagens que já estão confirmadas no histórico da sala
     if (this.pendingOutgoing.length > 0 && history.length > 0) {
@@ -988,12 +1190,21 @@ export class PeerRoomTransport {
         }
         this.callbacks.onRadioState?.(msg.state);
         break;
+      case 'world:event':
+        this.lastSeenWorldEventId = msg.event.id;
+        if (msg.event.timestamp > this.lastSeenWorldAt) {
+          this.lastSeenWorldAt = msg.event.timestamp;
+        }
+        this.callbacks.onWorldEvent?.(msg.event);
+        break;
       case 'sync:digest': {
         const outOfSync =
           msg.dialogueEpoch !== this.lastSeenDialogueEpoch ||
           msg.lastDialogueId !== this.lastSeenDialogueId ||
           msg.dialogueCount !== this.lastSeenDialogueCount ||
-          msg.radioUpdatedAt > this.lastSeenRadioAt;
+          msg.radioUpdatedAt > this.lastSeenRadioAt ||
+          msg.worldUpdatedAt > this.lastSeenWorldAt ||
+          (msg.lastWorldEventId && msg.lastWorldEventId !== this.lastSeenWorldEventId);
         if (outOfSync && this.guestConn?.open) {
           try {
             this.guestConn.send({ type: 'room:request_state' });
@@ -1018,6 +1229,7 @@ export class PeerRoomTransport {
       if (this.isHost) {
         const now = Date.now();
         let changed = false;
+        this.pruneHostWorldEvents();
         const digest: ServerToClientMessage = {
           type: 'sync:digest',
           dialogueCount: this.hostDialogue.length,
@@ -1027,6 +1239,11 @@ export class PeerRoomTransport {
               : null,
           dialogueEpoch: this.hostDialogueEpoch,
           radioUpdatedAt: this.hostRadioState?.updatedAt ?? 0,
+          worldUpdatedAt: this.hostWorldState?.updatedAt ?? 0,
+          lastWorldEventId:
+            this.hostRecentWorldEvents.length > 0
+              ? this.hostRecentWorldEvents[this.hostRecentWorldEvents.length - 1].id
+              : null,
           slots: {
             marcos: this.hostSlotOwners.marcos !== null,
             noy: this.hostSlotOwners.noy !== null,
@@ -1129,6 +1346,10 @@ export class PeerRoomTransport {
     if (this.guestLeaveTimer !== null) {
       window.clearTimeout(this.guestLeaveTimer);
       this.guestLeaveTimer = null;
+    }
+    if (this.statusGraceTimer !== null) {
+      window.clearTimeout(this.statusGraceTimer);
+      this.statusGraceTimer = null;
     }
   }
 }

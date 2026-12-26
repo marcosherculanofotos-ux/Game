@@ -1,5 +1,6 @@
 import type { CharacterActionId, CharacterId, FacingDirection, MarcosAnimState } from '../types';
-import type { FlowerType } from '../world/flowers';
+import type { FlowerSpotId, FlowerType } from '../world/flowers';
+import type { VeggieType } from '../world/garden';
 
 export type PlaySessionMode = 'solo' | 'multiplayer';
 
@@ -48,6 +49,44 @@ export interface RadioSyncState {
   updatedBy: CharacterId;
 }
 
+export type WorldActionPayload =
+  | { kind: 'garden:plant'; plotId: number; crop: VeggieType }
+  | { kind: 'garden:water'; plotId: number; crop?: VeggieType; stage?: 0 | 1 | 2 | 3 }
+  | { kind: 'garden:harvest'; plotId: number }
+  | { kind: 'garden:remove'; plotId: number }
+  | { kind: 'flower:pick_bush'; bushId: string; flowerType: FlowerType }
+  | { kind: 'flower:spot'; spotId: FlowerSpotId; placedFlower: FlowerType | null }
+  | { kind: 'dog:whistle' }
+  | { kind: 'dog:send_home' }
+  | { kind: 'swing:state'; occupied: boolean }
+  | { kind: 'chair:state'; side: 'left' | 'right' | null }
+  | { kind: 'player:action'; action: CharacterActionId | null };
+
+export interface WorldActionEvent {
+  id: string;
+  byCharacterId: CharacterId;
+  timestamp: number;
+  action: WorldActionPayload;
+}
+
+export interface SharedGardenPlotState {
+  id: number;
+  crop: VeggieType | null;
+  stage: 0 | 1 | 2 | 3;
+  watered: boolean;
+  growthProgress: number;
+}
+
+export interface SharedWorldState {
+  plots: SharedGardenPlotState[];
+  placedFlowers: Record<FlowerSpotId, FlowerType | null>;
+  bushCooldowns: Record<string, number>;
+  dogTargetCharacterId: CharacterId | null;
+  swingOccupiedBy: CharacterId | null;
+  chairsOccupiedBy: { left: CharacterId | null; right: CharacterId | null };
+  updatedAt: number;
+}
+
 export interface RoomSnapshot {
   roomId: string;
   slots: Record<CharacterId, boolean>;
@@ -56,7 +95,9 @@ export interface RoomSnapshot {
   assignedSlot: CharacterId | null;
   dialogueEpoch?: number;
   recentTransfers?: FlowerTransferEvent[];
+  recentWorldEvents?: WorldActionEvent[];
   radioState?: RadioSyncState | null;
+  worldState?: SharedWorldState | null;
 }
 
 export interface FlowerTransferEvent {
@@ -75,6 +116,7 @@ export type ClientToServerMessage =
   | { type: 'dialogue:clear' }
   | { type: 'flower:transfer'; id: string; toCharacterId: CharacterId; flowerType: FlowerType }
   | { type: 'radio:sync'; state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'> }
+  | { type: 'world:action'; id: string; action: WorldActionPayload }
   | { type: 'room:request_state' };
 
 export type ServerToClientMessage =
@@ -88,4 +130,5 @@ export type ServerToClientMessage =
   | { type: 'flower:transferred'; transfer: FlowerTransferEvent }
   | { type: 'flower:transfer_rejected'; id: string; reason: string }
   | { type: 'radio:state'; state: RadioSyncState }
-  | { type: 'sync:digest'; dialogueCount: number; lastDialogueId: string | null; dialogueEpoch: number; radioUpdatedAt: number; slots: Record<CharacterId, boolean> };
+  | { type: 'world:event'; event: WorldActionEvent }
+  | { type: 'sync:digest'; dialogueCount: number; lastDialogueId: string | null; dialogueEpoch: number; radioUpdatedAt: number; worldUpdatedAt: number; lastWorldEventId?: string | null; slots: Record<CharacterId, boolean> };

@@ -1,3 +1,4 @@
+import { CHARACTER_ACTION_MAP } from './animation/actionSprites';
 import {
   CHARACTER_MAP,
   getAllCharacterSpriteFrames,
@@ -11,7 +12,12 @@ import { PlayerPhysics } from './physics/PlayerPhysics';
 import { GameRenderer } from './render/GameRenderer';
 import { ParticlePool } from './render/ParticlePool';
 import type { CharacterActionId, CharacterId, GameMode, TelemetrySnapshot } from './types';
-import type { RemotePlayerState } from './multiplayer/types';
+import type {
+  RemotePlayerState,
+  SharedWorldState,
+  WorldActionEvent,
+  WorldActionPayload,
+} from './multiplayer/types';
 import { ChimneySmoke } from './world/ChimneySmoke';
 import { updateChickens } from './world/chickenCoop';
 import { updateDuckPond } from './world/duckPond';
@@ -25,6 +31,7 @@ import {
   updateFishing,
 } from './world/fishing';
 import {
+  VEGGIE_CATALOG,
   addCaughtFishToCrate,
   createInitialGardenState,
   depositToCrate,
@@ -48,6 +55,7 @@ import {
 } from './world/garden';
 import {
   FLOWER_CATALOG,
+  FLOWER_REGROW_SEC,
   consumeBouquetForTransfer,
   createInitialFlowerState,
   depositFlowersToCrate,
@@ -60,6 +68,8 @@ import {
   holdBouquetFromBag,
   interactFlowerSpot,
   pickFlowerFromBush,
+  receiveBouquetFromTransfer,
+  saveFlowerState,
   stowHeldBouquetToBag,
   sumFlowerInventory,
   updateFlowerState,
@@ -116,7 +126,11 @@ export interface GameEngineCallbacks {
   onCrateOpenRequest?: () => void;
   onDialogueToggle?: () => void;
   onRadioToggle?: () => void;
-  onLocalStateSync?: (state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'>) => void;
+  onLocalStateSync?: (
+    state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'>,
+    immediate?: boolean,
+  ) => void;
+  onLocalWorldAction?: (action: WorldActionPayload) => void;
   onFlowerTransferRequest?: (flowerType: FlowerType) => void;
   onNearRemotePlayerChange?: (near: boolean) => void;
 }
@@ -154,9 +168,22 @@ export class GameEngine {
   private lastFlowerKey = '';
   private lastPose: RenderPose | null = null;
   private remotePlayer: RemotePlayerState | null = null;
+  private remoteActionOverride: {
+    characterId: CharacterId;
+    action: CharacterActionId;
+    elapsed: number;
+    duration: number | null;
+  } | null = null;
+  private remoteGiftBouquetOverride: {
+    characterId: CharacterId;
+    flowerType: FlowerType;
+    timer: number;
+  } | null = null;
   private giftActionTimer = 0;
   private lastNearRemote = false;
   private radioPlaying = false;
+  private dogTargetCharacterId: CharacterId | null = null;
+  private remoteSwingOccupied = false;
 
   private resizeObserver: ResizeObserver | null = null;
 
@@ -355,8 +382,94 @@ export class GameEngine {
     return this.world.flowers.heldBouquet;
   }
 
+  private pushLocalStateNow(): void {
+    this.lastPose = this.animator.update(0, this.physics.state, PLAYER_PHYSICS_CONFIG, {
+      fishingFrameIndex:
+        this.world.fishing.phase !== 'idle'
+          ? getFishingFrameIndex(this.world.fishing)
+          : undefined,
+      fishingBobOffsetY:
+        this.world.fishing.phase !== 'idle'
+          ? getFishingBobOffsetY(this.world.fishing)
+          : undefined,
+    });
+    this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot(), true);
+  }
+
+  private triggerRemoteActionOverride(
+    characterId: CharacterId,
+    action: CharacterActionId,
+    duration: number | null,
+  ): void {
+    this.remoteActionOverride = {
+      characterId,
+      action,
+      elapsed: 0,
+      duration,
+    };
+  }
+
+  private getRenderRemotePlayer(): RemotePlayerState | null {
+    const base = this.remotePlayer;
+    if (!base) return null;
+
+    let result: RemotePlayerState = base;
+
+    if (
+      this.remoteGiftBouquetOverride &&
+      this.remoteGiftBouquetOverride.characterId === base.characterId &&
+      !base.heldBouquet
+    ) {
+      result = {
+        ...result,
+        heldBouquet: this.remoteGiftBouquetOverride.flowerType,
+      };
+    }
+
+    const activeOverride =
+      this.remoteActionOverride && this.remoteActionOverride.characterId === base.characterId
+        ? this.remoteActionOverride
+        : null;
+
+    const animAction: CharacterActionId | null = activeOverride
+      ? activeOverride.action
+      : base.activeAction;
+
+    if (animAction) {
+      const meta = CHARACTER_ACTION_MAP[animAction];
+      const frames = CHARACTER_MAP[base.characterId]?.actions[animAction];
+      if (meta && frames && frames.length > 0) {
+        const elapsed = activeOverride ? activeOverride.elapsed : this.worldTime;
+        let idx = 0;
+        if (frames.length > 1) {
+          const rawIdx = Math.floor(elapsed * meta.fps);
+          idx = meta.loop ? rawIdx % frames.length : Math.min(frames.length - 1, rawIdx);
+        }
+        const frame = frames[idx];
+        const nativeFacing = frame.nativeFacing ?? meta.defaultFacing;
+        const facingLeft = base.facing.includes('left');
+        const facingRight = base.facing.includes('right');
+        const flipX =
+          animAction === 'dance'
+            ? base.flipX
+            : (facingLeft && nativeFacing === 'right') ||
+              (facingRight && nativeFacing === 'left') ||
+              (!facingLeft && !facingRight ? base.flipX : false);
+        result = {
+          ...result,
+          activeAction: animAction,
+          frameSrc: activeOverride || meta.loop ? frame.src : base.frameSrc,
+          flipX: activeOverride ? flipX : base.flipX,
+        };
+      }
+    }
+
+    return result;
+  }
+
   /**
    * Conclui o envio do buquê no remetente após confirmação do servidor.
+   * Quem entrega NÃO mostra a caixa de presente (ela aparece apenas para quem recebe).
    */
   public consumeTransferredBouquet(flowerType: FlowerType, recipientName: string): void {
     const consumed = consumeBouquetForTransfer(this.world.flowers, flowerType);
@@ -364,9 +477,6 @@ export class GameEngine {
     if (this.remotePlayer) {
       this.faceWorldPoint(this.remotePlayer.x, this.remotePlayer.y);
     }
-    this.animator.setForcedAction('gift_giving');
-    this.giftActionTimer = 1.3;
-    this.callbacks.onActionChange?.('gift_giving');
     this.sound.playPlaceBouquet();
     this.particles.emitFlowerPetals(
       this.physics.state.x,
@@ -382,39 +492,65 @@ export class GameEngine {
     );
     this.emitFlowers(true);
     this.emitTelemetry(true);
-    this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
+    this.pushLocalStateNow();
   }
 
   /**
-   * Recebe flores transferidas: as flores somem com pétalas, toca a animação do comando (1)
-   * e exibe "Oba!Flores!" acima da cabeça do personagem.
+   * Recebe flores transferidas: adiciona o buquê diretamente na mão do jogador,
+   * exibe a animação da caixa de presente (gift_giving) com pétalas e a frase "Oba!Flores!".
    */
   public receiveTransferredBouquet(flowerType: FlowerType): void {
     this.sound.unlock();
     this.sound.playPickFlower();
+    receiveBouquetFromTransfer(this.world.flowers, flowerType);
+    this.physics.state.vx = 0;
+    this.physics.state.vy = 0;
+    if (this.remotePlayer) {
+      this.faceWorldPoint(this.remotePlayer.x, this.remotePlayer.y);
+    }
     this.particles.emitFlowerPetals(
       this.physics.state.x,
       this.physics.state.y - 54,
       FLOWER_CATALOG[flowerType].petalColors,
     );
-    this.animator.setForcedAction('cheer');
-    this.callbacks.onActionChange?.('cheer');
+    this.animator.setForcedAction('gift_giving');
+    this.giftActionTimer = 2.6;
+    this.callbacks.onActionChange?.('gift_giving');
     this.renderer.triggerOverheadPhrase(
       this.activeCharacterId,
       'Oba!Flores!',
       flowerType === 'pinkFlower' ? '#be185d' : '#a16207',
       4.0,
     );
+    showWorldPopup(
+      this.world.garden,
+      this.physics.state.x,
+      this.physics.state.y - 108,
+      `Recebeu ${FLOWER_CATALOG[flowerType].label}!`,
+      flowerType === 'pinkFlower' ? '#f9a8d4' : '#fef08a',
+    );
     this.emitFlowers(true);
     this.emitTelemetry(true);
-    this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
+    this.pushLocalStateNow();
   }
 
   /**
-   * Exibe também no lado do remetente o efeito visual e a frase "Oba!Flores!" acima do destinatário.
+   * Exibe também no lado do remetente a animação da caixa de presente, o buquê na mão,
+   * as pétalas e a frase "Oba!Flores!" acima do destinatário imediatamente.
    */
   public celebrateRemoteFlowerReceipt(targetId: CharacterId, flowerType: FlowerType): void {
+    this.triggerRemoteActionOverride(targetId, 'gift_giving', 2.6);
+    this.remoteGiftBouquetOverride = {
+      characterId: targetId,
+      flowerType,
+      timer: 4.5,
+    };
     if (this.remotePlayer && this.remotePlayer.characterId === targetId) {
+      this.remotePlayer = {
+        ...this.remotePlayer,
+        heldBouquet: flowerType,
+        activeAction: 'gift_giving',
+      };
       this.particles.emitFlowerPetals(
         this.remotePlayer.x,
         this.remotePlayer.y - 54,
@@ -437,6 +573,299 @@ export class GameEngine {
       text,
       color,
     );
+  }
+
+  /**
+   * Aplica em tempo real uma ação do mundo realizada pelo outro jogador
+   * (plantar, regar, colher, remover, flores, cachorro, balanço e cadeiras).
+   */
+  public applyRemoteWorldAction(event: WorldActionEvent): void {
+    const actorName = CHARACTER_MAP[event.byCharacterId]?.name ?? 'Outro jogador';
+    const act = event.action;
+
+    switch (act.kind) {
+      case 'garden:plant': {
+        const plot = this.world.garden.plots.find((p) => p.id === act.plotId);
+        if (!plot) return;
+        plot.crop = act.crop;
+        plot.stage = 0;
+        plot.watered = false;
+        plot.growthProgress = 0;
+        plot.pulseTimer = 0.45;
+        this.world.garden.revision += 1;
+        this.triggerRemoteActionOverride(event.byCharacterId, 'planting', 0.95);
+        this.sound.playPlantSeed();
+        this.particles.emitGardenSoil(plot.x, plot.y, false);
+        showWorldPopup(
+          this.world.garden,
+          plot.x,
+          plot.y - 34,
+          `${actorName} plantou ${VEGGIE_CATALOG[act.crop].label}!`,
+          '#fde68a',
+        );
+        saveGardenState(this.world.garden);
+        this.emitGarden(true);
+        break;
+      }
+      case 'garden:water': {
+        const plot = this.world.garden.plots.find((p) => p.id === act.plotId);
+        if (!plot) return;
+        if (!plot.crop && act.crop) {
+          plot.crop = act.crop;
+          plot.stage = act.stage ?? 0;
+        }
+        if (plot.crop) {
+          plot.watered = true;
+          plot.pulseTimer = 0.45;
+          this.world.garden.revision += 1;
+        }
+        this.triggerRemoteActionOverride(event.byCharacterId, 'watering', 1.05);
+        this.sound.playWaterPour();
+        this.particles.emitGardenWater(plot.x, plot.y);
+        saveGardenState(this.world.garden);
+        this.emitGarden(true);
+        break;
+      }
+      case 'garden:harvest': {
+        const plot = this.world.garden.plots.find((p) => p.id === act.plotId);
+        if (!plot) return;
+        const oldCrop = plot.crop;
+        plot.crop = null;
+        plot.stage = 0;
+        plot.watered = false;
+        plot.growthProgress = 0;
+        plot.pulseTimer = 0.45;
+        this.world.garden.revision += 1;
+        this.triggerRemoteActionOverride(event.byCharacterId, 'harvesting', 0.85);
+        this.sound.playHarvestPop();
+        this.particles.emitGardenSoil(plot.x, plot.y, true);
+        if (oldCrop) {
+          showWorldPopup(
+            this.world.garden,
+            plot.x,
+            plot.y - 34,
+            `${actorName} colheu ${VEGGIE_CATALOG[oldCrop].label}!`,
+            '#86efac',
+          );
+        }
+        saveGardenState(this.world.garden);
+        this.emitGarden(true);
+        break;
+      }
+      case 'garden:remove': {
+        const plot = this.world.garden.plots.find((p) => p.id === act.plotId);
+        if (!plot) return;
+        plot.crop = null;
+        plot.stage = 0;
+        plot.watered = false;
+        plot.growthProgress = 0;
+        plot.pulseTimer = 0.4;
+        this.world.garden.revision += 1;
+        this.triggerRemoteActionOverride(event.byCharacterId, 'harvesting', 0.85);
+        this.sound.playRemoveCrop();
+        this.particles.emitGardenSoil(plot.x, plot.y, true);
+        saveGardenState(this.world.garden);
+        this.emitGarden(true);
+        break;
+      }
+      case 'flower:pick_bush': {
+        const bush = this.world.bushes.find((b) => b.id === act.bushId);
+        this.world.flowers.bushCooldowns[act.bushId] = FLOWER_REGROW_SEC;
+        this.world.flowers.revision += 1;
+        this.triggerRemoteActionOverride(event.byCharacterId, 'harvesting', 0.8);
+        this.sound.playPickFlower();
+        if (bush) {
+          this.particles.emitFlowerPetals(
+            bush.x,
+            bush.y - 46,
+            FLOWER_CATALOG[act.flowerType].petalColors,
+          );
+          showWorldPopup(
+            this.world.garden,
+            bush.x,
+            bush.y - 98,
+            `${actorName} colheu ${FLOWER_CATALOG[act.flowerType].shortLabel}!`,
+            act.flowerType === 'pinkFlower' ? '#f9a8d4' : '#fef08a',
+          );
+        }
+        this.emitFlowers(true);
+        break;
+      }
+      case 'flower:spot': {
+        const meta = getFlowerSpotMeta(act.spotId);
+        this.world.flowers.placed[act.spotId] = act.placedFlower;
+        this.world.flowers.revision += 1;
+        if (act.placedFlower) {
+          this.sound.playPlaceBouquet();
+          this.particles.emitFlowerPetals(
+            meta.worldX,
+            meta.worldY - 22,
+            FLOWER_CATALOG[act.placedFlower].petalColors,
+          );
+          showWorldPopup(
+            this.world.garden,
+            meta.worldX,
+            meta.worldY - 46,
+            `${actorName} colocou ${FLOWER_CATALOG[act.placedFlower].shortLabel}!`,
+            act.placedFlower === 'pinkFlower' ? '#f9a8d4' : '#fef08a',
+          );
+        } else {
+          this.sound.playPickFlower();
+        }
+        saveFlowerState(this.world.flowers);
+        this.emitFlowers(true);
+        break;
+      }
+      case 'dog:whistle': {
+        this.dogTargetCharacterId = event.byCharacterId;
+        this.sound.playWhistle();
+        const dog = this.world.dog;
+        dog.awake = true;
+        dog.stuckTimer = 0;
+        dog.whistleNoteTimer = 1.2;
+        dog.comingByWhistle = true;
+        dog.barkTimer = 0.2;
+        if (dog.behavior === 'sleeping_home') {
+          dog.behavior = 'waking_bark';
+          dog.stateTimer = 0.45;
+          dog.animTime = 0;
+          dog.animPhase = 0;
+          dog.facing = 'right';
+          dog.lastHorizFacing = 'right';
+          dog.dirSwitchCooldown = 0;
+        } else {
+          dog.behavior = 'follow';
+        }
+        if (this.remotePlayer && this.remotePlayer.characterId === event.byCharacterId) {
+          showWorldPopup(
+            this.world.garden,
+            this.remotePlayer.x,
+            this.remotePlayer.y - 98,
+            `${actorName} chamou o cachorrinho!`,
+            '#fde68a',
+          );
+        }
+        this.emitTelemetry(true);
+        break;
+      }
+      case 'dog:send_home': {
+        this.dogTargetCharacterId = null;
+        this.world.dog.comingByWhistle = false;
+        this.world.dog.behavior = 'returning_home';
+        this.sound.playWhistle();
+        this.emitTelemetry(true);
+        break;
+      }
+      case 'swing:state': {
+        this.remoteSwingOccupied = act.occupied;
+        break;
+      }
+      case 'chair:state': {
+        // Posição sentada do outro jogador já é sincronizada por player:state
+        break;
+      }
+      case 'player:action': {
+        if (act.action) {
+          const isAutoShort =
+            act.action === 'knocking_on_door' ||
+            act.action === 'watering' ||
+            act.action === 'harvesting' ||
+            act.action === 'planting';
+          this.triggerRemoteActionOverride(
+            event.byCharacterId,
+            act.action,
+            isAutoShort ? 1.15 : null,
+          );
+          if (act.action === 'knocking_on_door') {
+            this.sound.playDoorKnock(0);
+          }
+        } else if (
+          this.remoteActionOverride &&
+          this.remoteActionOverride.characterId === event.byCharacterId
+        ) {
+          this.remoteActionOverride = null;
+        }
+        break;
+      }
+    }
+  }
+
+  /**
+   * Sincroniza o estado compartilhado da sala para quem entrou depois ou reconectou.
+   */
+  public applySharedWorldSnapshot(snapshot: SharedWorldState): void {
+    let gardenChanged = false;
+    if (Array.isArray(snapshot.plots) && snapshot.plots.length > 0) {
+      for (const remotePlot of snapshot.plots) {
+        const local = this.world.garden.plots.find((p) => p.id === remotePlot.id);
+        if (!local) continue;
+        if (
+          local.crop !== remotePlot.crop ||
+          local.stage !== remotePlot.stage ||
+          local.watered !== remotePlot.watered
+        ) {
+          local.crop = remotePlot.crop;
+          local.stage = remotePlot.stage;
+          local.watered = remotePlot.watered;
+          local.growthProgress = remotePlot.growthProgress;
+          gardenChanged = true;
+        }
+      }
+      if (gardenChanged) {
+        this.world.garden.revision += 1;
+        saveGardenState(this.world.garden);
+        this.emitGarden(true);
+      }
+    }
+
+    let flowersChanged = false;
+    if (snapshot.placedFlowers) {
+      for (const spotId of ['breakfast_table', 'picnic_blanket'] as FlowerSpotId[]) {
+        const incoming = snapshot.placedFlowers[spotId] ?? null;
+        if (this.world.flowers.placed[spotId] !== incoming) {
+          this.world.flowers.placed[spotId] = incoming;
+          flowersChanged = true;
+        }
+      }
+    }
+    if (snapshot.bushCooldowns) {
+      for (const [bushId, cd] of Object.entries(snapshot.bushCooldowns)) {
+        if (typeof cd === 'number' && cd > 0) {
+          this.world.flowers.bushCooldowns[bushId] = Math.max(
+            this.world.flowers.bushCooldowns[bushId] ?? 0,
+            cd,
+          );
+          flowersChanged = true;
+        }
+      }
+    }
+    if (flowersChanged) {
+      this.world.flowers.revision += 1;
+      saveFlowerState(this.world.flowers);
+      this.emitFlowers(true);
+    }
+
+    if (snapshot.dogTargetCharacterId) {
+      if (this.dogTargetCharacterId !== snapshot.dogTargetCharacterId) {
+        this.world.dog.whistleNoteTimer = 0.9;
+      }
+      this.dogTargetCharacterId = snapshot.dogTargetCharacterId;
+      if (this.world.dog.behavior === 'sleeping_home') {
+        this.world.dog.awake = true;
+        this.world.dog.behavior = 'follow';
+      }
+    } else if (snapshot.dogTargetCharacterId === null && this.dogTargetCharacterId !== null) {
+      this.dogTargetCharacterId = null;
+      if (this.world.dog.behavior !== 'sleeping_home') {
+        this.world.dog.behavior = 'returning_home';
+      }
+    }
+
+    if (snapshot.swingOccupiedBy && snapshot.swingOccupiedBy !== this.activeCharacterId) {
+      this.remoteSwingOccupied = true;
+    } else {
+      this.remoteSwingOccupied = false;
+    }
   }
 
   public getLocalStateSnapshot(): Omit<RemotePlayerState, 'characterId' | 'updatedAt'> {
@@ -488,6 +917,13 @@ export class GameEngine {
     this.sound.unlock();
     this.sound.playWhistle();
     whistleForDog(this.world.dog);
+    if (this.world.dog.behavior === 'returning_home') {
+      this.dogTargetCharacterId = null;
+      this.callbacks.onLocalWorldAction?.({ kind: 'dog:send_home' });
+    } else {
+      this.dogTargetCharacterId = this.activeCharacterId;
+      this.callbacks.onLocalWorldAction?.({ kind: 'dog:whistle' });
+    }
     this.emitTelemetry(true);
   }
 
@@ -512,8 +948,15 @@ export class GameEngine {
     this.callbacks.onActionChange?.('watering');
     this.sound.playWaterPour();
     this.particles.emitGardenWater(plot.x, plot.y);
+    this.callbacks.onLocalWorldAction?.({
+      kind: 'garden:water',
+      plotId: plot.id,
+      crop: plot.crop ?? undefined,
+      stage: plot.stage,
+    });
     this.emitGarden(true);
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
     return true;
   }
 
@@ -525,14 +968,21 @@ export class GameEngine {
     if (!plot) return false;
     this.sound.unlock();
     this.faceWorldPoint(plot.x, plot.y);
-    const ok = plantCrop(this.world.garden, plot.id, seed ?? this.world.garden.selectedSeed);
+    const usedSeed = seed ?? this.world.garden.selectedSeed;
+    const ok = plantCrop(this.world.garden, plot.id, usedSeed);
     if (!ok) return false;
     this.animator.setForcedAction('planting');
     this.callbacks.onActionChange?.('planting');
     this.sound.playPlantSeed();
     this.particles.emitGardenSoil(plot.x, plot.y, false);
+    this.callbacks.onLocalWorldAction?.({
+      kind: 'garden:plant',
+      plotId: plot.id,
+      crop: usedSeed,
+    });
     this.emitGarden(true);
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
     return true;
   }
 
@@ -550,8 +1000,10 @@ export class GameEngine {
     this.callbacks.onActionChange?.('harvesting');
     this.sound.playHarvestPop();
     this.particles.emitGardenSoil(plot.x, plot.y, true);
+    this.callbacks.onLocalWorldAction?.({ kind: 'garden:harvest', plotId: plot.id });
     this.emitGarden(true);
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
     return true;
   }
 
@@ -569,8 +1021,10 @@ export class GameEngine {
     this.callbacks.onActionChange?.('harvesting');
     this.sound.playRemoveCrop();
     this.particles.emitGardenSoil(plot.x, plot.y, true);
+    this.callbacks.onLocalWorldAction?.({ kind: 'garden:remove', plotId: plot.id });
     this.emitGarden(true);
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
     return true;
   }
 
@@ -632,8 +1086,14 @@ export class GameEngine {
       bush.y - 46,
       FLOWER_CATALOG[result.type].petalColors,
     );
+    this.callbacks.onLocalWorldAction?.({
+      kind: 'flower:pick_bush',
+      bushId: bush.id,
+      flowerType: result.type,
+    });
     this.emitFlowers(true);
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
     return true;
   }
 
@@ -644,10 +1104,10 @@ export class GameEngine {
     this.faceWorldPoint(meta.worldX, meta.worldY);
     const outcome = interactFlowerSpot(this.world.flowers, this.world.garden, spotId);
     if (outcome === 'none') return false;
+    const placedType = this.world.flowers.placed[spotId];
     if (outcome === 'taken') {
       this.sound.playPickFlower();
     } else {
-      const placedType = this.world.flowers.placed[spotId];
       this.sound.playPlaceBouquet();
       if (placedType) {
         this.particles.emitFlowerPetals(
@@ -657,8 +1117,14 @@ export class GameEngine {
         );
       }
     }
+    this.callbacks.onLocalWorldAction?.({
+      kind: 'flower:spot',
+      spotId,
+      placedFlower: placedType,
+    });
     this.emitFlowers(true);
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
     return true;
   }
 
@@ -685,6 +1151,7 @@ export class GameEngine {
       this.sound.playPickFlower();
       this.emitFlowers(true);
       this.emitTelemetry(true);
+      this.pushLocalStateNow();
     }
   }
 
@@ -701,6 +1168,7 @@ export class GameEngine {
       this.sound.playPlantSeed();
       this.emitFlowers(true);
       this.emitTelemetry(true);
+      this.pushLocalStateNow();
     }
   }
 
@@ -820,7 +1288,9 @@ export class GameEngine {
       this.animator.clearAction();
       this.sound.unlock();
       this.sound.playStep(0.6);
+      this.callbacks.onLocalWorldAction?.({ kind: 'swing:state', occupied: false });
       this.emitTelemetry(true);
+      this.pushLocalStateNow();
       return false;
     }
 
@@ -836,7 +1306,9 @@ export class GameEngine {
       this.physics.state.facing = 'down';
       this.sound.unlock();
       this.sound.playSwingCreak();
+      this.callbacks.onLocalWorldAction?.({ kind: 'swing:state', occupied: true });
       this.emitTelemetry(true);
+      this.pushLocalStateNow();
       return true;
     }
     return false;
@@ -856,7 +1328,9 @@ export class GameEngine {
       this.animator.clearAction();
       this.sound.unlock();
       this.sound.playStep(0.55);
+      this.callbacks.onLocalWorldAction?.({ kind: 'chair:state', side: null });
       this.emitTelemetry(true);
+      this.pushLocalStateNow();
       return false;
     }
 
@@ -879,7 +1353,9 @@ export class GameEngine {
       this.physics.state.facing = side === 'left' ? 'down_right' : 'down_left';
       this.sound.unlock();
       this.sound.playStep(0.45);
+      this.callbacks.onLocalWorldAction?.({ kind: 'chair:state', side });
       this.emitTelemetry(true);
+      this.pushLocalStateNow();
       return true;
     }
     return false;
@@ -1025,9 +1501,10 @@ export class GameEngine {
     }
     this.sound.unlock();
     const next = this.animator.triggerAction(actionId);
-    this.lastPose = this.animator.update(0, this.physics.state, PLAYER_PHYSICS_CONFIG);
     this.callbacks.onActionChange?.(next);
+    this.callbacks.onLocalWorldAction?.({ kind: 'player:action', action: next });
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
     return next;
   }
 
@@ -1040,9 +1517,10 @@ export class GameEngine {
       cancelFishing(this.world.fishing);
     }
     this.animator.clearAction();
-    this.lastPose = this.animator.update(0, this.physics.state, PLAYER_PHYSICS_CONFIG);
     this.callbacks.onActionChange?.(null);
+    this.callbacks.onLocalWorldAction?.({ kind: 'player:action', action: null });
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
   }
 
   public toggleMute(): boolean {
@@ -1144,6 +1622,9 @@ export class GameEngine {
         dt,
         () => this.sound.playSwingCreak(),
       );
+      if (this.remoteSwingOccupied && !this.world.swing.occupied) {
+        this.world.swing.angle = Math.sin(this.worldTime * 2.5) * 0.16;
+      }
       updateBreakfastChairs(
         this.world.breakfastChair,
         this.physics.state.x,
@@ -1158,11 +1639,20 @@ export class GameEngine {
           (this.remotePlayer.animState === 'run' ||
             Math.hypot(this.remotePlayer.vx, this.remotePlayer.vy) > 195),
       );
+      const followRemoteDog =
+        this.dogTargetCharacterId !== null &&
+        this.remotePlayer !== null &&
+        this.remotePlayer.characterId === this.dogTargetCharacterId;
+      const dogTargetX = followRemoteDog ? this.remotePlayer!.x : this.physics.state.x;
+      const dogTargetY = followRemoteDog ? this.remotePlayer!.y : this.physics.state.y;
+      const dogTargetFacing = followRemoteDog
+        ? this.remotePlayer!.facing
+        : this.physics.state.facing;
       updatePetDog(
         this.world.dog,
-        this.physics.state.x,
-        this.physics.state.y,
-        this.physics.state.facing,
+        dogTargetX,
+        dogTargetY,
+        dogTargetFacing,
         dt,
         (x, y, rx, ry) => isWorldBlocked(this.world, x, y, rx, ry),
         (x, y) => getWaterDepthAt(this.world, x, y),
@@ -1171,7 +1661,7 @@ export class GameEngine {
           const volScale = 0.25 + 0.75 * t * t;
           this.sound.playDogBark(volScale, double);
         },
-        localRunning || remoteRunning,
+        followRemoteDog ? remoteRunning : localRunning,
       );
       updatePorchCat(this.world.cat, dt);
       if (updateGarden(this.world.garden, dt)) {
@@ -1186,7 +1676,26 @@ export class GameEngine {
           this.giftActionTimer = 0;
           if (this.animator.clearActionIf('gift_giving')) {
             this.callbacks.onActionChange?.(null);
+            this.callbacks.onLocalWorldAction?.({ kind: 'player:action', action: null });
+            this.pushLocalStateNow();
           }
+        }
+      }
+
+      if (this.remoteActionOverride) {
+        this.remoteActionOverride.elapsed += dt;
+        if (
+          this.remoteActionOverride.duration !== null &&
+          this.remoteActionOverride.elapsed >= this.remoteActionOverride.duration
+        ) {
+          this.remoteActionOverride = null;
+        }
+      }
+
+      if (this.remoteGiftBouquetOverride) {
+        this.remoteGiftBouquetOverride.timer -= dt;
+        if (this.remoteGiftBouquetOverride.timer <= 0) {
+          this.remoteGiftBouquetOverride = null;
         }
       }
 
@@ -1238,7 +1747,7 @@ export class GameEngine {
             this.smoke,
             this.worldTime,
             this.activeCharacterId,
-            this.remotePlayer,
+            this.getRenderRemotePlayer(),
             this.radioPlaying,
           );
           this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
@@ -1287,7 +1796,7 @@ export class GameEngine {
             this.smoke,
             this.worldTime,
             this.activeCharacterId,
-            this.remotePlayer,
+            this.getRenderRemotePlayer(),
             this.radioPlaying,
           );
           this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
@@ -1444,7 +1953,7 @@ export class GameEngine {
         this.smoke,
         this.worldTime,
         this.activeCharacterId,
-        this.remotePlayer,
+        this.getRenderRemotePlayer(),
         this.radioPlaying,
       );
       this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
@@ -1503,7 +2012,7 @@ export class GameEngine {
         this.smoke,
         this.worldTime,
         this.activeCharacterId,
-        this.remotePlayer,
+        this.getRenderRemotePlayer(),
         this.radioPlaying,
       );
     } else {
@@ -1523,7 +2032,7 @@ export class GameEngine {
         this.smoke,
         this.worldTime,
         this.activeCharacterId,
-        this.remotePlayer,
+        this.getRenderRemotePlayer(),
         this.radioPlaying,
       );
     }

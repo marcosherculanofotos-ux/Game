@@ -68,6 +68,31 @@ interface ClientConn {
   disconnectTimer: NodeJS.Timeout | null;
 }
 
+interface SharedGardenPlotState {
+  id: number;
+  crop: 'carrot' | 'tomato' | 'lettuce' | 'strawberry' | null;
+  stage: 0 | 1 | 2 | 3;
+  watered: boolean;
+  growthProgress: number;
+}
+
+interface SharedWorldState {
+  plots: SharedGardenPlotState[];
+  placedFlowers: { breakfast_table: 'pinkFlower' | 'whiteFlower' | null; picnic_blanket: 'pinkFlower' | 'whiteFlower' | null };
+  bushCooldowns: Record<string, number>;
+  dogTargetCharacterId: CharacterId | null;
+  swingOccupiedBy: CharacterId | null;
+  chairsOccupiedBy: { left: CharacterId | null; right: CharacterId | null };
+  updatedAt: number;
+}
+
+interface WorldActionEventRecord {
+  id: string;
+  byCharacterId: CharacterId;
+  timestamp: number;
+  action: Record<string, unknown>;
+}
+
 interface RoomState {
   roomId: string;
   clients: Map<string, ClientConn>;
@@ -76,9 +101,12 @@ interface RoomState {
   dialogueHistory: DialogueMessage[];
   dialogueEpoch: number;
   recentTransfers: FlowerTransferEvent[];
+  recentWorldEvents: WorldActionEventRecord[];
   seenDialogueIds: Set<string>;
   seenTransferIds: Set<string>;
+  seenWorldEventIds: Set<string>;
   radioState: RadioSyncState | null;
+  worldState: SharedWorldState | null;
 }
 
 const PORT = 3000;
@@ -86,6 +114,8 @@ const HOST = '0.0.0.0';
 const MAX_DIALOGUE_HISTORY = 200;
 const MAX_DIALOGUE_LENGTH = 240;
 const TRANSFER_TTL_MS = 60_000;
+const WORLD_EVENT_TTL_MS = 30_000;
+const MAX_RECENT_WORLD_EVENTS = 40;
 const HTTP_CLIENT_TIMEOUT_MS = 12_000;
 const WS_CLIENT_TIMEOUT_MS = 30_000;
 const WORLD_HALF_W = 2450;
@@ -131,9 +161,12 @@ function getOrCreateRoom(roomId: string): RoomState {
       dialogueHistory: [],
       dialogueEpoch: 0,
       recentTransfers: [],
+      recentWorldEvents: [],
       seenDialogueIds: new Set<string>(),
       seenTransferIds: new Set<string>(),
+      seenWorldEventIds: new Set<string>(),
       radioState: null,
+      worldState: null,
     };
   rooms.set(roomId, room);
   }
@@ -147,8 +180,16 @@ function pruneRecentTransfers(room: RoomState): void {
   }
 }
 
+function pruneRecentWorldEvents(room: RoomState): void {
+  const cutoff = Date.now() - WORLD_EVENT_TTL_MS;
+  if (room.recentWorldEvents.length > 0 && room.recentWorldEvents[0].timestamp < cutoff) {
+    room.recentWorldEvents = room.recentWorldEvents.filter((e) => e.timestamp >= cutoff);
+  }
+}
+
 function buildRoomSnapshot(room: RoomState, assignedSlot: CharacterId | null) {
   pruneRecentTransfers(room);
+  pruneRecentWorldEvents(room);
   return {
     roomId: room.roomId,
     slots: {
@@ -162,8 +203,10 @@ function buildRoomSnapshot(room: RoomState, assignedSlot: CharacterId | null) {
     dialogueHistory: room.dialogueHistory,
     dialogueEpoch: room.dialogueEpoch,
     recentTransfers: room.recentTransfers,
+    recentWorldEvents: room.recentWorldEvents,
     assignedSlot,
     radioState: room.radioState,
+    worldState: room.worldState,
   };
 }
 
@@ -523,6 +566,109 @@ function processRoomMessage(
     const payload = { type: 'radio:state', state };
     broadcastRoomWs(room, payload, conn);
     return payload;
+  }
+
+  if (type === 'world:action') {
+    const rawId = typeof msg.id === 'string' ? msg.id.trim().slice(0, 80) : '';
+    const id = rawId || `wld_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    if (room.seenWorldEventIds.has(id)) return null;
+    const rawAction =
+      msg.action && typeof msg.action === 'object' ? (msg.action as Record<string, unknown>) : null;
+    if (!rawAction || typeof rawAction.kind !== 'string') return null;
+
+    if (room.seenWorldEventIds.size > 500) {
+      room.seenWorldEventIds.clear();
+    }
+    room.seenWorldEventIds.add(id);
+
+    const byCharacterId: CharacterId = conn.characterId ?? 'marcos';
+    if (!room.worldState) {
+      room.worldState = {
+        plots: [],
+        placedFlowers: { breakfast_table: null, picnic_blanket: null },
+        bushCooldowns: {},
+        dogTargetCharacterId: null,
+        swingOccupiedBy: null,
+        chairsOccupiedBy: { left: null, right: null },
+        updatedAt: Date.now(),
+      };
+    }
+    const ws = room.worldState;
+    const kind = rawAction.kind;
+    if (kind !== 'player:action') {
+      ws.updatedAt = Date.now();
+    }
+    if (kind === 'garden:plant' && typeof rawAction.plotId === 'number') {
+      const crop = rawAction.crop;
+      if (crop === 'carrot' || crop === 'tomato' || crop === 'lettuce' || crop === 'strawberry') {
+        const idx = ws.plots.findIndex((p) => p.id === rawAction.plotId);
+        const next: SharedGardenPlotState = { id: rawAction.plotId, crop, stage: 0, watered: false, growthProgress: 0 };
+        if (idx >= 0) ws.plots[idx] = next;
+        else ws.plots.push(next);
+      }
+    } else if (kind === 'garden:water' && typeof rawAction.plotId === 'number') {
+      let plot = ws.plots.find((p) => p.id === rawAction.plotId);
+      const crop = rawAction.crop;
+      const validCrop =
+        crop === 'carrot' || crop === 'tomato' || crop === 'lettuce' || crop === 'strawberry'
+          ? crop
+          : null;
+      const rawStage = rawAction.stage;
+      const validStage: 0 | 1 | 2 | 3 =
+        rawStage === 1 || rawStage === 2 || rawStage === 3 ? rawStage : 0;
+      if (!plot && validCrop) {
+        plot = { id: rawAction.plotId, crop: validCrop, stage: validStage, watered: true, growthProgress: 0 };
+        ws.plots.push(plot);
+      } else if (plot) {
+        plot.watered = true;
+        if (!plot.crop && validCrop) plot.crop = validCrop;
+        if (validStage > plot.stage) plot.stage = validStage;
+      }
+    } else if ((kind === 'garden:harvest' || kind === 'garden:remove') && typeof rawAction.plotId === 'number') {
+      const idx = ws.plots.findIndex((p) => p.id === rawAction.plotId);
+      const empty: SharedGardenPlotState = { id: rawAction.plotId, crop: null, stage: 0, watered: false, growthProgress: 0 };
+      if (idx >= 0) ws.plots[idx] = empty;
+      else ws.plots.push(empty);
+    } else if (kind === 'flower:pick_bush' && typeof rawAction.bushId === 'string') {
+      ws.bushCooldowns[rawAction.bushId.slice(0, 64)] = 18;
+    } else if (kind === 'flower:spot' && (rawAction.spotId === 'breakfast_table' || rawAction.spotId === 'picnic_blanket')) {
+      const placed =
+        rawAction.placedFlower === 'pinkFlower' || rawAction.placedFlower === 'whiteFlower'
+          ? rawAction.placedFlower
+          : null;
+      ws.placedFlowers[rawAction.spotId] = placed;
+    } else if (kind === 'dog:whistle') {
+      ws.dogTargetCharacterId = byCharacterId;
+    } else if (kind === 'dog:send_home') {
+      ws.dogTargetCharacterId = null;
+    } else if (kind === 'swing:state') {
+      ws.swingOccupiedBy = Boolean(rawAction.occupied)
+        ? byCharacterId
+        : ws.swingOccupiedBy === byCharacterId
+          ? null
+          : ws.swingOccupiedBy;
+    } else if (kind === 'chair:state') {
+      if (ws.chairsOccupiedBy.left === byCharacterId) ws.chairsOccupiedBy.left = null;
+      if (ws.chairsOccupiedBy.right === byCharacterId) ws.chairsOccupiedBy.right = null;
+      if (rawAction.side === 'left' || rawAction.side === 'right') {
+        ws.chairsOccupiedBy[rawAction.side] = byCharacterId;
+      }
+    }
+
+    const event: WorldActionEventRecord = {
+      id,
+      byCharacterId,
+      timestamp: Date.now(),
+      action: rawAction,
+    };
+    pruneRecentWorldEvents(room);
+    room.recentWorldEvents.push(event);
+    if (room.recentWorldEvents.length > MAX_RECENT_WORLD_EVENTS) {
+      room.recentWorldEvents.shift();
+    }
+    const payload = { type: 'world:event', event };
+    broadcastRoomWs(room, payload, conn);
+    return null;
   }
 
   if (type === 'room:request_state') {

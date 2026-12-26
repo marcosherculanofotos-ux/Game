@@ -34,6 +34,7 @@ export class ServerRoomTransport {
   private lastRadioUpdatedAt = 0;
   private lastKnownRemote: CharacterId | null = null;
   private seenTransferIds = new Set<string>();
+  private seenWorldEventIds = new Set<string>();
   private pageUnloadBound = () => {
     this.sendLeaveBeacon();
   };
@@ -75,6 +76,7 @@ export class ServerRoomTransport {
     this.lastDialogueEpoch = 0;
     this.lastRadioUpdatedAt = 0;
     this.seenTransferIds.clear();
+    this.seenWorldEventIds.clear();
     if (typeof window !== 'undefined') {
       window.removeEventListener('pagehide', this.pageUnloadBound);
       window.removeEventListener('beforeunload', this.pageUnloadBound);
@@ -113,20 +115,25 @@ export class ServerRoomTransport {
     void this.postHttpAction(msg);
   }
 
-  public sendPlayerState(state: LocalStatePayload): void {
+  public sendPlayerState(state: LocalStatePayload, immediate = false): void {
     if (!this.claimedCharacter) return;
     this.pendingLocalState = state;
-    if (!this.connected || this.mode !== 'ws' || this.ws?.readyState !== WebSocket.OPEN) {
+    if (!this.connected) return;
+    if (this.mode !== 'ws' || this.ws?.readyState !== WebSocket.OPEN) {
+      if (immediate) {
+        void this.syncHttp(this.sessionSeq);
+      }
       return;
     }
 
     const now = performance.now();
     const signature = `${Math.round(state.x)}|${Math.round(state.y)}|${Math.round(state.z)}|${state.facing}|${state.animState}|${state.activeAction ?? ''}|${state.frameSrc}|${state.flipX ? 1 : 0}|${state.isSwimming ? 1 : 0}|${state.heldBouquet ?? ''}|${state.isSeated ? 1 : 0}`;
-    if (signature === this.lastStateSignature && now - this.lastSendAt < 450) {
+    if (!immediate && signature === this.lastStateSignature && now - this.lastSendAt < 450) {
       return;
     }
     if (
-      now - this.lastSendAt < 50 &&
+      !immediate &&
+      now - this.lastSendAt < 45 &&
       state.activeAction === null &&
       Math.abs(state.vx) + Math.abs(state.vy) > 0
     ) {
@@ -309,6 +316,19 @@ export class ServerRoomTransport {
       }
     }
 
+    const myCharId = room.assignedSlot ?? this.claimedCharacter;
+    if (Array.isArray(room.recentWorldEvents)) {
+      for (const ev of room.recentWorldEvents) {
+        if (this.seenWorldEventIds.has(ev.id)) continue;
+        this.seenWorldEventIds.add(ev.id);
+        if (this.seenWorldEventIds.size > 400) {
+          this.seenWorldEventIds.clear();
+        }
+        if (myCharId && ev.byCharacterId === myCharId) continue;
+        this.callbacks.onWorldEvent?.(ev);
+      }
+    }
+
     const myId = room.assignedSlot ?? this.claimedCharacter;
     if (myId) {
       const other: CharacterId = myId === 'marcos' ? 'noy' : 'marcos';
@@ -392,6 +412,10 @@ export class ServerRoomTransport {
           this.lastRadioUpdatedAt = msg.state.updatedAt;
         }
         this.callbacks.onRadioState?.(msg.state);
+        break;
+      case 'world:event':
+        this.seenWorldEventIds.add(msg.event.id);
+        this.callbacks.onWorldEvent?.(msg.event);
         break;
       case 'sync:digest':
         break;
