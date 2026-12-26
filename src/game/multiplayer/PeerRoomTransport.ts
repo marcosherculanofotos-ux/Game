@@ -58,11 +58,15 @@ export class PeerRoomTransport {
   private sessionSeq = 0;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
+  private connectTimeoutTimer: number | null = null;
   private claimedCharacter: CharacterId | null = null;
   private pendingClaim: { characterId: CharacterId; initialState?: LocalStatePayload } | null = null;
   private pendingLocalState: LocalStatePayload | null = null;
   private lastSendAt = 0;
   private lastStateSignature = '';
+  private pageHideBound = () => {
+    this.teardownPeer();
+  };
 
   // Estado autoritativo da sala quando este navegador é o Host
   private hostPeers = new Map<string, HostPeerSlot>();
@@ -87,6 +91,10 @@ export class PeerRoomTransport {
     this.clearTimers();
     this.teardownPeer();
     this.resetHostState();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.pageHideBound);
+      window.addEventListener('pagehide', this.pageHideBound);
+    }
     this.callbacks.onStatusChange?.('connecting');
     this.attemptHost(this.sessionSeq);
   }
@@ -98,6 +106,9 @@ export class PeerRoomTransport {
     this.claimedCharacter = null;
     this.pendingClaim = null;
     this.pendingLocalState = null;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.pageHideBound);
+    }
     this.clearTimers();
     this.teardownPeer();
     this.resetHostState();
@@ -195,9 +206,21 @@ export class PeerRoomTransport {
     this.peer = peer;
 
     let switchedToGuest = false;
+    this.clearConnectTimeout();
+    this.connectTimeoutTimer = window.setTimeout(() => {
+      if (this.destroyed || seq !== this.sessionSeq || this.connected || switchedToGuest) return;
+      this.teardownPeer();
+      this.scheduleRetry(seq, 700);
+    }, 6000);
 
     peer.on('open', () => {
+      this.clearConnectTimeout();
       if (this.destroyed || seq !== this.sessionSeq) {
+        try {
+          peer.disconnect();
+        } catch {
+          // Sem ação
+        }
         peer.destroy();
         return;
       }
@@ -240,6 +263,7 @@ export class PeerRoomTransport {
     });
 
     peer.on('error', (err) => {
+      this.clearConnectTimeout();
       if (this.destroyed || seq !== this.sessionSeq || switchedToGuest) return;
       if (err.type === 'unavailable-id') {
         switchedToGuest = true;
@@ -248,7 +272,7 @@ export class PeerRoomTransport {
         return;
       }
       if (!this.connected) {
-        this.scheduleRetry(seq, 1200);
+        this.scheduleRetry(seq, 1000);
       }
     });
 
@@ -337,11 +361,11 @@ export class PeerRoomTransport {
       const openTimeout = window.setTimeout(() => {
         if (this.destroyed || seq !== this.sessionSeq) return;
         if (!conn.open) {
-          // Se o Host antigo acabou de fechar a aba, tenta virar o novo Host!
+          // Se o Host antigo acabou de fechar a aba, tenta virar o novo Host rapidamente!
           this.teardownPeer();
           this.attemptHost(seq);
         }
-      }, 4500);
+      }, 2500);
 
       conn.on('open', () => {
         window.clearTimeout(openTimeout);
@@ -721,6 +745,7 @@ export class PeerRoomTransport {
   }
 
   private teardownPeer(): void {
+    this.clearConnectTimeout();
     if (this.guestConn) {
       try {
         this.guestConn.close();
@@ -730,16 +755,30 @@ export class PeerRoomTransport {
       this.guestConn = null;
     }
     if (this.peer) {
+      const p = this.peer;
+      this.peer = null;
       try {
-        this.peer.destroy();
+        p.disconnect();
       } catch {
         // Sem ação
       }
-      this.peer = null;
+      try {
+        p.destroy();
+      } catch {
+        // Sem ação
+      }
+    }
+  }
+
+  private clearConnectTimeout(): void {
+    if (this.connectTimeoutTimer !== null) {
+      window.clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
     }
   }
 
   private clearTimers(): void {
+    this.clearConnectTimeout();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

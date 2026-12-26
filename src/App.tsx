@@ -159,6 +159,7 @@ export default function App() {
   const seenDialogueIdsRef = useRef<Set<string>>(new Set());
   const seenTransferIdsRef = useRef<Set<string>>(new Set());
   const copyTimerRef = useRef<number | null>(null);
+  const joinTimerRef = useRef<number | null>(null);
 
   const remoteConnectedRef = useRef<boolean>(remoteConnected);
   remoteConnectedRef.current = remoteConnected;
@@ -320,11 +321,19 @@ export default function App() {
           }
         },
         onError: (msg) => {
+          if (joinTimerRef.current !== null) {
+            window.clearTimeout(joinTimerRef.current);
+            joinTimerRef.current = null;
+          }
           setIsJoiningSlot(false);
           setSlotError(msg);
         },
         onRoomState: (room) => syncRoomSnapshot(room),
         onSlotClaimed: (claimedId, room) => {
+          if (joinTimerRef.current !== null) {
+            window.clearTimeout(joinTimerRef.current);
+            joinTimerRef.current = null;
+          }
           setIsJoiningSlot(false);
           setSlotError(null);
           characterIdRef.current = claimedId;
@@ -338,6 +347,10 @@ export default function App() {
           }
         },
         onSlotRejected: (_rejectedId, reason, room) => {
+          if (joinTimerRef.current !== null) {
+            window.clearTimeout(joinTimerRef.current);
+            joinTimerRef.current = null;
+          }
           setIsJoiningSlot(false);
           setSlotError(reason);
           syncRoomSnapshot(room);
@@ -401,6 +414,9 @@ export default function App() {
       clearBubbleTimers();
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (joinTimerRef.current !== null) {
+        window.clearTimeout(joinTimerRef.current);
       }
     };
   }, [clearBubbleTimers]);
@@ -559,11 +575,19 @@ export default function App() {
         const instantClient = new MultiplayerClient({
           onStatusChange: (status) => setConnectionStatus(status),
           onError: (msg) => {
+            if (joinTimerRef.current !== null) {
+              window.clearTimeout(joinTimerRef.current);
+              joinTimerRef.current = null;
+            }
             setIsJoiningSlot(false);
             setSlotError(msg);
           },
           onRoomState: (room) => syncRoomSnapshot(room),
           onSlotClaimed: (claimedId, room) => {
+            if (joinTimerRef.current !== null) {
+              window.clearTimeout(joinTimerRef.current);
+              joinTimerRef.current = null;
+            }
             setIsJoiningSlot(false);
             setSlotError(null);
             characterIdRef.current = claimedId;
@@ -575,6 +599,10 @@ export default function App() {
             if (snap) instantClient.sendPlayerState(snap);
           },
           onSlotRejected: (_rejectedId, reason, room) => {
+            if (joinTimerRef.current !== null) {
+              window.clearTimeout(joinTimerRef.current);
+              joinTimerRef.current = null;
+            }
             setIsJoiningSlot(false);
             setSlotError(reason);
             syncRoomSnapshot(room);
@@ -617,6 +645,14 @@ export default function App() {
       }
       setSlotError(null);
       setIsJoiningSlot(true);
+      if (joinTimerRef.current !== null) {
+        window.clearTimeout(joinTimerRef.current);
+      }
+      joinTimerRef.current = window.setTimeout(() => {
+        joinTimerRef.current = null;
+        setIsJoiningSlot(false);
+        setSlotError('Demorou para conectar à sala. Confira a internet e tente novamente.');
+      }, 8000);
       const snapshot = engineRef.current?.getLocalStateSnapshot();
       client.claimSlot(characterIdRef.current, snapshot);
       return;
