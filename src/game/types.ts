@@ -28,7 +28,8 @@ export type CharacterActionId =
   | 'idle_pose'
   | 'watering'
   | 'harvesting'
-  | 'planting';
+  | 'planting'
+  | 'dance';
 
 export interface CharacterActionMeta {
   id: CharacterActionId;
@@ -147,6 +148,7 @@ export interface TelemetrySnapshot {
   canFish: boolean;
   fishingPhase: 'idle' | 'casting' | 'waiting' | 'bite' | 'caught';
   chairState: 'idle' | 'near_left' | 'near_right' | 'sitting_left' | 'sitting_right';
+  radioNear?: boolean;
 }
 
 export type CharacterId = 'marcos' | 'noy';

@@ -1,4 +1,4 @@
-import { Check, Copy, User, Users } from 'lucide-react';
+import { Check, Copy, Minimize2, Smartphone, User, Users } from 'lucide-react';
 import { CHARACTER_LIST, CHARACTER_MAP } from '../game/animation/characters';
 import type { ConnectionStatus, PlaySessionMode } from '../game/multiplayer/types';
 import type { CharacterId } from '../game/types';
@@ -11,10 +11,13 @@ interface TitleOverlayProps {
   occupiedSlots: Record<CharacterId, boolean>;
   slotError: string | null;
   copiedInvite: boolean;
+  isFullscreen?: boolean;
+  verticalMode?: boolean;
   onSelectCharacter: (id: CharacterId) => void;
   onPlayModeChange: (mode: PlaySessionMode) => void;
   onRoomIdChange: (id: string) => void;
   onCopyInviteLink: () => void;
+  onToggleVerticalFullscreen?: () => void;
   onStart: () => void;
 }
 
@@ -55,10 +58,13 @@ export function TitleOverlay({
   occupiedSlots,
   slotError,
   copiedInvite,
+  isFullscreen = false,
+  verticalMode = false,
   onSelectCharacter,
   onPlayModeChange,
   onRoomIdChange,
   onCopyInviteLink,
+  onToggleVerticalFullscreen,
   onStart,
 }: TitleOverlayProps) {
   const activeCharacter = CHARACTER_MAP[activeCharacterId];
@@ -77,8 +83,8 @@ export function TitleOverlay({
         : 'Reconectando...';
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-30 flex flex-col items-center justify-start pt-[4vh] sm:pt-[6vh]">
-      <div className="flex w-[calc(100vw-2rem)] max-w-[404px] flex-col items-center rounded-3xl border border-[#1E293B]/12 bg-[#F8FAFC]/90 px-6 py-5 text-center shadow-xl backdrop-blur-md">
+    <div className="safe-area-hud safe-area-bottom pointer-events-none fixed inset-0 z-30 flex flex-col items-center justify-center sm:justify-start sm:pt-[6vh]">
+      <div className="no-scrollbar pointer-events-auto flex max-h-[90dvh] w-[calc(100vw-1.5rem)] max-w-[404px] flex-col items-center overflow-y-auto rounded-3xl border border-[#1E293B]/12 bg-[#F8FAFC]/92 px-5 py-4 text-center shadow-xl backdrop-blur-md sm:px-6 sm:py-5">
         <svg
           width="260"
           height="58"
@@ -181,7 +187,7 @@ export function TitleOverlay({
                 maxLength={24}
                 onChange={(e) => onRoomIdChange(e.target.value)}
                 placeholder="vila"
-                className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1.5 font-mono text-xs font-semibold text-[#0F172A] focus:border-[#E07A5F] focus:outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-2 font-mono text-sm font-semibold text-[#0F172A] focus:border-[#E07A5F] focus:outline-none sm:py-1.5 sm:text-xs"
               />
               <button
                 type="button"
@@ -280,7 +286,7 @@ export function TitleOverlay({
           type="button"
           disabled={isStartDisabled}
           onClick={onStart}
-          className={`motion-safe-transition pointer-events-auto mt-3.5 min-h-[46px] w-full rounded-xl px-8 py-2.5 text-base font-semibold text-[#F8FAFC] shadow-sm transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F] ${
+          className={`motion-safe-transition pointer-events-auto mt-3.5 min-h-[48px] w-full rounded-xl px-6 py-2.5 text-base font-semibold text-[#F8FAFC] shadow-sm transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F] ${
             isStartDisabled
               ? 'cursor-not-allowed bg-[#94A3B8]'
               : `cursor-pointer active:scale-97 ${activePortrait.buttonClass}`
@@ -293,8 +299,35 @@ export function TitleOverlay({
               : `Jogar com ${activeCharacter.name}`}
         </button>
 
-        <p className="mt-2.5 text-[11px] text-[#475569]">
+        {onToggleVerticalFullscreen && (
+          <button
+            type="button"
+            onClick={onToggleVerticalFullscreen}
+            className={`mt-2 flex min-h-[42px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition-colors active:scale-98 ${
+              isFullscreen && verticalMode
+                ? 'border-[#2B3A4D] bg-[#2B3A4D] text-white'
+                : 'border-[#CBD5E1] bg-white text-[#1E293B] hover:bg-[#F1F5F9]'
+            }`}
+          >
+            {isFullscreen && verticalMode ? (
+              <>
+                <Minimize2 className="h-4 w-4" />
+                <span>Sair da tela inteira vertical</span>
+              </>
+            ) : (
+              <>
+                <Smartphone className="h-4 w-4" />
+                <span>Tela inteira vertical (celular)</span>
+              </>
+            )}
+          </button>
+        )}
+
+        <p className="mt-2.5 hidden text-[11px] text-[#475569] sm:block">
           WASD / Setas mover · Espaço pular · T conversas · H comandos
+        </p>
+        <p className="mt-2.5 text-[11px] text-[#475569] sm:hidden">
+          Use o joystick para andar e toque em Extras para ações rápidas
         </p>
       </div>
     </div>

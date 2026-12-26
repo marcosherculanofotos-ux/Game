@@ -83,6 +83,11 @@ import {
 } from '../world/treeSwing';
 import { HOUSE_MARCOS_META, WORLD_TILE_COUNT, tileSrc } from '../world/worldAssets';
 import {
+  VILLAGE_RADIO_META,
+  getVillageRadioSprite,
+  isNearVillageRadio,
+} from '../world/villageRadio';
+import {
   resolveCampTentSortY,
   type GeneratedWorld,
   type WorldCrab,
@@ -338,6 +343,7 @@ export class GameRenderer {
     worldTime: number,
     activeCharacterId: CharacterId,
     remotePlayer: RemotePlayerState | null = null,
+    radioPlaying = false,
   ): void {
     const screenCenterX = viewportWidth * 0.5;
     const screenCenterY = viewportHeight * 0.48;
@@ -1295,6 +1301,20 @@ export class GameRenderer {
             },
           });
         }
+      }
+    }
+
+    // Rádio retrô da vila (com sprite animado e notas musicais flutuantes quando toca!)
+    {
+      const rx = Math.round(screenCenterX + VILLAGE_RADIO_META.x - camX);
+      const ry = Math.round(screenCenterY + VILLAGE_RADIO_META.y - camY);
+      if (rx >= -80 && rx <= viewportWidth + 80 && ry >= -100 && ry <= viewportHeight + 60) {
+        const nearRadio = isNearVillageRadio(player.x, player.y);
+        drawList.push({
+          sortY: VILLAGE_RADIO_META.y + 4,
+          draw: () =>
+            this.drawVillageRadio(ctx, rx, ry, worldTime, radioPlaying, nearRadio),
+        });
       }
     }
 
@@ -3055,10 +3075,17 @@ export class GameRenderer {
 
       ctx.save();
       ctx.translate(drawX, drawY);
+      if (pose.rotation) {
+        ctx.rotate(pose.rotation);
+      }
       ctx.scale(pose.flipX ? -pose.scaleX : pose.scaleX, pose.scaleY);
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(img, Math.round(-drawW * 0.5), -drawH + 2, drawW, drawH);
       ctx.restore();
+
+      if (pose.activeAction === 'dance') {
+        this.drawDanceNotes(ctx, drawX, drawY - drawH + 14, worldTime);
+      }
 
       if (player.facing !== 'up') {
         drawHeldBouquet();
@@ -3128,6 +3155,117 @@ export class GameRenderer {
       drawW,
       drawH,
     );
+    ctx.restore();
+  }
+
+  private drawVillageRadio(
+    ctx: CanvasRenderingContext2D,
+    sx: number,
+    sy: number,
+    worldTime: number,
+    isPlaying: boolean,
+    isNear: boolean,
+  ): void {
+    const beatCycle = worldTime * 7.2;
+    const beatFrame = isPlaying && Math.sin(beatCycle) > 0;
+    const bounceY = isPlaying ? -Math.abs(Math.sin(beatCycle * 0.5)) * 2.6 : 0;
+    const scaleX = isPlaying ? 1 + Math.sin(beatCycle) * 0.045 : 1;
+    const scaleY = isPlaying ? 1 - Math.sin(beatCycle) * 0.04 : 1;
+    const sprite = getVillageRadioSprite(beatFrame);
+
+    ctx.save();
+
+    // Sombra suave no gramado
+    ctx.fillStyle = 'rgba(24, 38, 16, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 2, 22, 7.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Anel luminoso de interação quando o jogador está perto do rádio
+    if (isNear) {
+      const pulse = 0.55 + Math.sin(worldTime * 5.2) * 0.3;
+      ctx.strokeStyle = `rgba(253, 224, 71, ${pulse.toFixed(3)})`;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.ellipse(sx, sy + 1, 29, 10, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Aura musical sutil enquanto toca
+    if (isPlaying) {
+      const ringProgress = (worldTime * 1.15) % 1;
+      ctx.strokeStyle = `rgba(254, 240, 138, ${((1 - ringProgress) * 0.55).toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(
+        sx,
+        sy - 16,
+        18 + ringProgress * 26,
+        8 + ringProgress * 12,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      ctx.stroke();
+    }
+
+    // Sprite do rádio em pixel art com squash-stretch na batida
+    ctx.translate(sx, sy + 2 + bounceY);
+    ctx.scale(scaleX, scaleY);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(
+      sprite,
+      Math.round(-VILLAGE_RADIO_META.drawWidth * 0.5),
+      -VILLAGE_RADIO_META.drawHeight,
+      VILLAGE_RADIO_META.drawWidth,
+      VILLAGE_RADIO_META.drawHeight,
+    );
+    ctx.restore();
+
+    // Notas musicais flutuantes coloridas subindo do rádio quando está tocando
+    if (isPlaying) {
+      const glyphs = ['♪', '♫', '♪'];
+      const colors = ['#fde047', '#f9a8d4', '#67e8f9'];
+      ctx.save();
+      ctx.font = 'bold 16px "DM Sans", sans-serif';
+      ctx.textAlign = 'center';
+      for (let i = 0; i < 3; i += 1) {
+        const p = (worldTime * 0.72 + i * 0.33) % 1;
+        const nx = sx + (i - 1) * 14 + Math.sin(p * Math.PI * 2.5 + i * 1.7) * 9;
+        const ny = sy - 46 - p * 44;
+        const alpha = Math.sin(p * Math.PI);
+        ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+        ctx.fillStyle = '#1c1917';
+        ctx.fillText(glyphs[i], nx + 1, ny + 1);
+        ctx.fillStyle = colors[i];
+        ctx.fillText(glyphs[i], nx, ny);
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawDanceNotes(
+    ctx: CanvasRenderingContext2D,
+    centerX: number,
+    topY: number,
+    worldTime: number,
+  ): void {
+    const glyphs = ['♪', '✦', '♫'];
+    const colors = ['#fde047', '#f9a8d4', '#7dd3fc'];
+    ctx.save();
+    ctx.font = 'bold 14px "DM Sans", sans-serif';
+    ctx.textAlign = 'center';
+    for (let i = 0; i < 3; i += 1) {
+      const p = (worldTime * 0.9 + i * 0.33) % 1;
+      const side = i % 2 === 0 ? -1 : 1;
+      const nx = centerX + side * (16 + p * 12) + Math.sin(p * Math.PI * 2 + i) * 5;
+      const ny = topY + 12 - p * 28;
+      ctx.globalAlpha = Math.max(0, Math.sin(p * Math.PI));
+      ctx.fillStyle = '#1e293b';
+      ctx.fillText(glyphs[i], nx + 1, ny + 1);
+      ctx.fillStyle = colors[i];
+      ctx.fillText(glyphs[i], nx, ny);
+    }
     ctx.restore();
   }
 

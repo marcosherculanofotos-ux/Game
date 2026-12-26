@@ -11,6 +11,7 @@ import { getFlowerSprites } from '../game/world/flowerSprites';
 interface FlowerHudProps {
   flowers: FlowerSnapshot;
   hideBottomPrompt?: boolean;
+  extrasOpen?: boolean;
   recipientName?: string;
   canTransfer?: boolean;
   nearRemotePlayer?: boolean;
@@ -24,6 +25,7 @@ interface FlowerHudProps {
 export function FlowerHud({
   flowers,
   hideBottomPrompt = false,
+  extrasOpen = false,
   recipientName = 'outro jogador',
   canTransfer = false,
   nearRemotePlayer = false,
@@ -64,7 +66,7 @@ export function FlowerHud({
     <>
       {/* Chip discreto no canto superior esquerdo quando está segurando um buquê */}
       {held && heldMeta && (
-        <div className="safe-area-hud pointer-events-none fixed left-0 top-[4.5rem] z-20 flex sm:top-[4.75rem]">
+        <div className="safe-area-hud pointer-events-none fixed left-0 top-[3.75rem] z-20 flex sm:top-[4.75rem]">
           <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-2xl border-2 border-[#78350f]/45 bg-[#fff8ea]/94 px-2.5 py-1.5 text-[#3a1f0d] shadow-md backdrop-blur-md">
             <img
               src={iconFor(held)}
@@ -114,7 +116,7 @@ export function FlowerHud({
 
       {/* Chip rápido se tiver buquê apenas na mochila durante o multiplayer */}
       {!held && firstBagFlower && canTransfer && onTransferBouquet && (
-        <div className="safe-area-hud pointer-events-none fixed left-0 top-[4.5rem] z-20 flex sm:top-[4.75rem]">
+        <div className="safe-area-hud pointer-events-none fixed left-0 top-[3.75rem] z-20 flex sm:top-[4.75rem]">
           <button
             type="button"
             onClick={() => onTransferBouquet(firstBagFlower)}
@@ -135,13 +137,17 @@ export function FlowerHud({
 
       {/* Ação contextual perto do outro jogador com buquê */}
       {showTransferPrompt && transferableType && onTransferBouquet && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-24 z-20 flex justify-center px-3 sm:bottom-8">
+        <div
+          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+            extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+          }`}
+        >
           <button
             type="button"
             onClick={() => onTransferBouquet(transferableType)}
-            className="pointer-events-auto flex cursor-pointer items-center gap-2.5 rounded-2xl border-2 border-[#be185d]/55 bg-[#fdf2f8]/96 px-4 py-2 text-sm font-bold text-[#831843] shadow-lg backdrop-blur-md transition-transform hover:bg-white active:scale-95"
+            className="pointer-events-auto flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-2xl border-2 border-[#be185d]/55 bg-[#fdf2f8]/96 px-4 py-2 text-sm font-bold text-[#831843] shadow-lg backdrop-blur-md transition-transform hover:bg-white active:scale-95"
           >
-            <span className="font-mono-tabular rounded-md bg-[#db2777] px-1.5 py-0.5 text-xs font-bold text-white">
+            <span className="font-mono-tabular hidden rounded-md bg-[#db2777] px-1.5 py-0.5 text-xs font-bold text-white sm:inline">
               F
             </span>
             <img
@@ -161,13 +167,17 @@ export function FlowerHud({
 
       {/* Ação contextual perto da mesa de café ou toalha de piquenique */}
       {showSpotPrompt && nearSpot && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-24 z-20 flex justify-center px-3 sm:bottom-8">
+        <div
+          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+            extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+          }`}
+        >
           <button
             type="button"
             onClick={() => onInteractSpot(nearSpot.id)}
-            className="pointer-events-auto flex cursor-pointer items-center gap-2.5 rounded-2xl border-2 border-[#92400e]/45 bg-[#fff8ea]/95 px-4 py-2 text-sm font-bold text-[#3a1f0d] shadow-lg backdrop-blur-md transition-transform hover:bg-white active:scale-95"
+            className="pointer-events-auto flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-2xl border-2 border-[#92400e]/45 bg-[#fff8ea]/95 px-4 py-2 text-sm font-bold text-[#3a1f0d] shadow-lg backdrop-blur-md transition-transform hover:bg-white active:scale-95"
           >
-            <span className="font-mono-tabular rounded-md bg-[#b45309] px-1.5 py-0.5 text-xs font-bold text-white">
+            <span className="font-mono-tabular hidden rounded-md bg-[#b45309] px-1.5 py-0.5 text-xs font-bold text-white sm:inline">
               F
             </span>
             <img
@@ -201,19 +211,23 @@ export function FlowerHud({
 
       {/* Ação contextual perto de um arbusto de flores */}
       {showBushPrompt && nearBush && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-24 z-20 flex justify-center px-3 sm:bottom-8">
+        <div
+          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+            extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+          }`}
+        >
           {nearBush.ready ? (
             <button
               type="button"
               onClick={onPickBush}
-              className={`pointer-events-auto flex cursor-pointer items-center gap-2.5 rounded-2xl border-2 px-4 py-2 text-sm font-bold shadow-lg backdrop-blur-md transition-transform active:scale-95 ${
+              className={`pointer-events-auto flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-2xl border-2 px-4 py-2 text-sm font-bold shadow-lg backdrop-blur-md transition-transform active:scale-95 ${
                 nearBush.type === 'pinkFlower'
                   ? 'border-[#be185d]/45 bg-[#fdf2f8]/95 text-[#831843] hover:bg-white'
                   : 'border-[#ca8a04]/45 bg-[#fefce8]/95 text-[#713f12] hover:bg-white'
               }`}
             >
               <span
-                className={`font-mono-tabular rounded-md px-1.5 py-0.5 text-xs font-bold text-white ${
+                className={`font-mono-tabular hidden rounded-md px-1.5 py-0.5 text-xs font-bold text-white sm:inline ${
                   nearBush.type === 'pinkFlower' ? 'bg-[#db2777]' : 'bg-[#ca8a04]'
                 }`}
               >

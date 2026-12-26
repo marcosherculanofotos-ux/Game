@@ -93,6 +93,7 @@ import {
   updateTreeSwing,
 } from './world/treeSwing';
 import { HOUSE_MARCOS_META, getAllWorldSpriteFrames } from './world/worldAssets';
+import { isNearVillageRadio } from './world/villageRadio';
 import {
   SWIM_ENTER_DEPTH,
   SWIM_EXIT_DEPTH,
@@ -114,6 +115,7 @@ export interface GameEngineCallbacks {
   onFlowerChange?: (snapshot: FlowerSnapshot) => void;
   onCrateOpenRequest?: () => void;
   onDialogueToggle?: () => void;
+  onRadioToggle?: () => void;
   onLocalStateSync?: (state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'>) => void;
   onFlowerTransferRequest?: (flowerType: FlowerType) => void;
   onNearRemotePlayerChange?: (near: boolean) => void;
@@ -154,6 +156,7 @@ export class GameEngine {
   private remotePlayer: RemotePlayerState | null = null;
   private giftActionTimer = 0;
   private lastNearRemote = false;
+  private radioPlaying = false;
 
   private resizeObserver: ResizeObserver | null = null;
 
@@ -195,6 +198,10 @@ export class GameEngine {
       },
       onInteract: () => {
         if (this.mode === 'PLAYING') {
+          if (isNearVillageRadio(this.physics.state.x, this.physics.state.y)) {
+            this.callbacks.onRadioToggle?.();
+            return;
+          }
           if (!this.toggleSwing()) {
             this.toggleBreakfastChair();
           }
@@ -213,6 +220,11 @@ export class GameEngine {
       onDialogueToggle: () => {
         if (this.mode === 'PLAYING') {
           this.callbacks.onDialogueToggle?.();
+        }
+      },
+      onRadioToggle: () => {
+        if (this.mode === 'PLAYING') {
+          this.callbacks.onRadioToggle?.();
         }
       },
     });
@@ -579,6 +591,19 @@ export class GameEngine {
   public playCrateSound(open: boolean): void {
     this.sound.unlock();
     this.sound.playCrateToggle(open);
+  }
+
+  public playMessageSentSound(): void {
+    this.sound.playMessageSent();
+  }
+
+  public keepMusicAlive(): void {
+    this.sound.keepMusicAlive();
+  }
+
+  public setRadioPlaying(playing: boolean): void {
+    this.radioPlaying = playing;
+    this.sound.setRadioPlaying(playing);
   }
 
   public pickFlowerBush(bushId?: string): boolean {
@@ -1203,6 +1228,7 @@ export class GameEngine {
             this.worldTime,
             this.activeCharacterId,
             this.remotePlayer,
+            this.radioPlaying,
           );
           this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
           this.telemetryTimer += dt;
@@ -1251,6 +1277,7 @@ export class GameEngine {
             this.worldTime,
             this.activeCharacterId,
             this.remotePlayer,
+            this.radioPlaying,
           );
           this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
           this.telemetryTimer += dt;
@@ -1407,6 +1434,7 @@ export class GameEngine {
         this.worldTime,
         this.activeCharacterId,
         this.remotePlayer,
+        this.radioPlaying,
       );
       this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
 
@@ -1465,6 +1493,7 @@ export class GameEngine {
         this.worldTime,
         this.activeCharacterId,
         this.remotePlayer,
+        this.radioPlaying,
       );
     } else {
       const frozenPose =
@@ -1484,6 +1513,7 @@ export class GameEngine {
         this.worldTime,
         this.activeCharacterId,
         this.remotePlayer,
+        this.radioPlaying,
       );
     }
   }
@@ -1504,7 +1534,8 @@ export class GameEngine {
     const canFish = canFishAt(this.world, p);
     const fishingPhase = this.world.fishing.phase;
     const chairState = getChairInteractionState(this.world.breakfastChair);
-    const key = `${xMeters}|${yMeters}|${zMeters}|${speed}|${p.grounded}|${p.facing}|${animState}|${activeAction ?? ''}|${depthPct}|${p.isSwimming}|${swingState}|${dogState}|${canFish}|${fishingPhase}|${chairState}`;
+    const radioNear = isNearVillageRadio(p.x, p.y);
+    const key = `${xMeters}|${yMeters}|${zMeters}|${speed}|${p.grounded}|${p.facing}|${animState}|${activeAction ?? ''}|${depthPct}|${p.isSwimming}|${swingState}|${dogState}|${canFish}|${fishingPhase}|${chairState}|${radioNear}`;
     if (!force && key === this.lastTelemetryKey) return;
     this.lastTelemetryKey = key;
 
@@ -1524,6 +1555,7 @@ export class GameEngine {
       canFish,
       fishingPhase,
       chairState,
+      radioNear,
     });
   }
 

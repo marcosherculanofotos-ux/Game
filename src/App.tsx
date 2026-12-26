@@ -1,11 +1,13 @@
 import {
   Coffee,
-  Dog,
   Fish,
   Gamepad2,
   MessageCircle,
+  Minimize2,
   Pause,
+  Radio,
   RotateCcw,
+  Smartphone,
   Square,
   Users,
   Volume2,
@@ -19,17 +21,18 @@ import { DialogueHistoryPanel } from './components/DialogueHistoryPanel';
 import { FlowerHud } from './components/FlowerHud';
 import { GameCanvas } from './components/GameCanvas';
 import { GardenHud } from './components/GardenHud';
+import { MobileExtraActions } from './components/MobileExtraActions';
 import { PauseModal } from './components/PauseModal';
+import { RadioModal } from './components/RadioModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
+import { useFullscreen } from './hooks/useFullscreen';
 import { CHARACTER_ACTION_MAP } from './game/animation/actionSprites';
 import { CHARACTER_MAP } from './game/animation/characters';
-import { ANIM_STATE_LABELS, FACING_LABELS } from './game/config';
 import {
   BUBBLE_LIFETIME_MS,
   createDialogueId,
   MAX_ACTIVE_BUBBLES,
-  SAMPLE_DIALOGUES,
 } from './game/dialogue/dialogueConfig';
 import type { GameEngine } from './game/GameEngine';
 import {
@@ -74,6 +77,7 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   canFish: false,
   fishingPhase: 'idle',
   chairState: 'idle',
+  radioNear: false,
 };
 
 const INITIAL_GARDEN: GardenSnapshot = {
@@ -117,6 +121,11 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [commandsOpen, setCommandsOpen] = useState(false);
   const [crateOpen, setCrateOpen] = useState(false);
+  const [radioOpen, setRadioOpen] = useState(false);
+  const [radioPlaying, setRadioPlaying] = useState(false);
+  const [extrasOpen, setExtrasOpen] = useState(false);
+  const { isFullscreen, verticalMode, toggleFullscreen, toggleVerticalFullscreen } =
+    useFullscreen();
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(INITIAL_TELEMETRY);
   const [garden, setGarden] = useState<GardenSnapshot>(INITIAL_GARDEN);
   const [flowers, setFlowers] = useState<FlowerSnapshot>(INITIAL_FLOWERS);
@@ -140,6 +149,7 @@ export default function App() {
 
   // Estado do sistema de diálogo (balões animados + histórico rolável)
   const [dialogueOpen, setDialogueOpen] = useState(false);
+  const [autoStartVoice, setAutoStartVoice] = useState(false);
   const [dialogueHistory, setDialogueHistory] = useState<DialogueMessage[]>([]);
   const [activeBubbles, setActiveBubbles] = useState<DialogueMessage[]>([]);
 
@@ -147,8 +157,6 @@ export default function App() {
   const bubbleTimersRef = useRef<Map<string, number>>(new Map());
   const seenDialogueIdsRef = useRef<Set<string>>(new Set());
   const seenTransferIdsRef = useRef<Set<string>>(new Set());
-  const nextTestSpeakerRef = useRef<CharacterId>('marcos');
-  const testLineIdxRef = useRef<Record<CharacterId, number>>({ marcos: 0, noy: 0 });
   const copyTimerRef = useRef<number | null>(null);
 
   const remoteConnectedRef = useRef<boolean>(remoteConnected);
@@ -172,9 +180,14 @@ export default function App() {
   const playModeRef = useRef<PlaySessionMode>(playMode);
   playModeRef.current = playMode;
 
+  const handleRadioPlayingChange = useCallback((playing: boolean) => {
+    setRadioPlaying(playing);
+    engineRef.current?.setRadioPlaying(playing);
+  }, []);
+
   useEffect(() => {
-    engineRef.current?.setInputBlocked(commandsOpen || crateOpen);
-  }, [commandsOpen, crateOpen]);
+    engineRef.current?.setInputBlocked(commandsOpen || crateOpen || radioOpen);
+  }, [commandsOpen, crateOpen, radioOpen]);
 
   const clearBubbleTimers = useCallback(() => {
     bubbleTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -228,6 +241,7 @@ export default function App() {
       crateOpenRef.current = false;
       setCommandsOpen(false);
       setCrateOpen(false);
+      setExtrasOpen(false);
     }
     engineRef.current?.setMode(nextMode);
   }, []);
@@ -437,21 +451,13 @@ export default function App() {
     [pushDialogueMessage],
   );
 
-  const handleSendTestLine = useCallback(
-    (speaker: CharacterId) => {
-      const lines = SAMPLE_DIALOGUES[speaker];
-      const idx = testLineIdxRef.current[speaker] % lines.length;
-      testLineIdxRef.current[speaker] = idx + 1;
-      handleSendDialogue(speaker, lines[idx]);
-    },
-    [handleSendDialogue],
-  );
+  const handleMessageSentViaEnter = useCallback(() => {
+    engineRef.current?.playMessageSentSound();
+  }, []);
 
-  const handleAlternateTestLine = useCallback(() => {
-    const speaker = nextTestSpeakerRef.current;
-    handleSendTestLine(speaker);
-    nextTestSpeakerRef.current = speaker === 'marcos' ? 'noy' : 'marcos';
-  }, [handleSendTestLine]);
+  const handleAudioKeepAlive = useCallback(() => {
+    engineRef.current?.keepMusicAlive();
+  }, []);
 
   const handleClearDialogue = useCallback(() => {
     clearDialogueLocal();
@@ -673,6 +679,11 @@ export default function App() {
       onDialogueToggle: () => {
         setDialogueOpen((prev) => !prev);
       },
+      onRadioToggle: () => {
+        setCommandsOpen(false);
+        setCrateOpen(false);
+        setRadioOpen((prev) => !prev);
+      },
       onLocalStateSync: (state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'>) => {
         if (playModeRef.current === 'multiplayer') {
           mpClientRef.current?.sendPlayerState(state);
@@ -694,108 +705,72 @@ export default function App() {
     : null;
   const isSittingChair =
     telemetry.chairState === 'sitting_left' || telemetry.chairState === 'sitting_right';
-  const stateLabel =
-    telemetry.swingState === 'swinging'
-      ? 'Balançando'
-      : isSittingChair
-        ? 'Tomando chá'
-        : telemetry.fishingPhase === 'bite'
-          ? 'Peixe fisgou!'
-          : telemetry.fishingPhase === 'caught'
-            ? 'Peixe fisgado!'
-            : telemetry.fishingPhase === 'waiting' || telemetry.fishingPhase === 'casting'
-              ? 'Pescando'
-              : activeActionMeta
-                ? activeActionMeta.label
-                : ANIM_STATE_LABELS[telemetry.animState];
-  const facingMeta = FACING_LABELS[telemetry.facing];
-  const fmt = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}`;
 
   return (
     <main className="relative h-dvh w-screen overflow-hidden bg-[#2E7293]">
       {/* Canvas isolado a 60fps */}
       <GameCanvas callbacks={callbacks} onEngineReady={handleEngineReady} />
 
-      {/* Cabeçalho compacto com nome de Marcos ou Noy, estado atual e acesso aos comandos */}
+      {/* Cabeçalho compacto com nome de Marcos ou Noy e acesso aos comandos */}
       {mode !== 'TITLE_MENU' && (
         <header className="safe-area-hud pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-2">
-          <div className="pointer-events-auto flex items-center gap-2.5 rounded-2xl border border-[#1E293B]/12 bg-[#F8FAFC]/88 px-3.5 py-2 shadow-sm backdrop-blur-md">
-            <div className="flex flex-col leading-tight">
-              <div className="flex items-center gap-2">
+          <div className="pointer-events-auto flex min-w-0 items-center gap-2 rounded-2xl border border-[#1E293B]/12 bg-[#F8FAFC]/90 px-2.5 py-1.5 shadow-sm backdrop-blur-md sm:gap-2.5 sm:px-3.5 sm:py-2">
+            <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 shrink-0 rounded-full sm:h-2.5 sm:w-2.5 ${
+                  characterId === 'noy' ? 'bg-[#9B4D6A]' : 'bg-[#2B3A4D]'
+                }`}
+              />
+              <h1 className="font-display truncate text-sm font-bold text-[#0F172A] sm:text-lg">
+                {activeName}
+              </h1>
+              {playMode === 'multiplayer' && (
                 <span
-                  aria-hidden="true"
-                  className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                    characterId === 'noy' ? 'bg-[#9B4D6A]' : 'bg-[#2B3A4D]'
-                  }`}
-                />
-                <h1 className="font-display text-base font-bold text-[#0F172A] sm:text-lg">
-                  {activeName}
-                </h1>
-                <span
-                  className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${
-                    activeActionMeta
-                      ? 'bg-[#E07A5F] text-white'
-                      : 'bg-[#1E293B]/8 text-[#334155]'
+                  title={
+                    remoteConnected
+                      ? `${characterId === 'marcos' ? 'Noy' : 'Marcos'} online na sala ${roomId || 'vila'}`
+                      : `Aguardando segundo jogador na sala ${roomId || 'vila'}`
+                  }
+                  className={`hidden items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold sm:inline-flex ${
+                    remoteConnected
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
                   }`}
                 >
-                  {stateLabel}
+                  <Users className="h-3 w-3" />
+                  <span>{remoteConnected ? '2/2' : '1/2'}</span>
                 </span>
-                {playMode === 'multiplayer' && (
-                  <span
-                    title={
-                      remoteConnected
-                        ? `${characterId === 'marcos' ? 'Noy' : 'Marcos'} online na sala ${roomId || 'vila'}`
-                        : `Aguardando segundo jogador na sala ${roomId || 'vila'}`
-                    }
-                    className={`hidden items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold sm:inline-flex ${
-                      remoteConnected
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-amber-100 text-amber-800'
-                    }`}
-                  >
-                    <Users className="h-3 w-3" />
-                    <span>{remoteConnected ? '2/2' : '1/2'}</span>
-                  </span>
-                )}
-                {activeActionMeta && !telemetry.isSwimming && (
-                  <button
-                    type="button"
-                    onClick={handleClearAction}
-                    aria-label="Parar ação"
-                    title="Parar ação"
-                    className="flex h-6 cursor-pointer items-center gap-1 rounded-md bg-[#1E293B] px-2 text-[10px] font-semibold text-white transition-colors hover:bg-[#334155]"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                    Parar
-                  </button>
-                )}
-              </div>
-              <div className="font-mono-tabular mt-0.5 hidden items-center gap-x-1.5 text-[10px] text-[#475569] sm:flex">
-                <span>X {fmt(telemetry.xMeters)}</span>
-                <span aria-hidden="true">·</span>
-                <span>Y {fmt(telemetry.yMeters)}</span>
-                <span aria-hidden="true">·</span>
-                <span aria-label={`Olhando para ${facingMeta.name}`}>{facingMeta.arrow}</span>
-                <span aria-hidden="true">·</span>
-                <span>{telemetry.speed} px/s</span>
-              </div>
+              )}
+              {activeActionMeta && !telemetry.isSwimming && (
+                <button
+                  type="button"
+                  onClick={handleClearAction}
+                  aria-label="Parar ação"
+                  title="Parar ação"
+                  className="flex h-6 cursor-pointer items-center gap-1 rounded-md bg-[#1E293B] px-2 text-[10px] font-semibold text-white transition-colors hover:bg-[#334155]"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  Parar
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="pointer-events-auto flex items-center gap-1 rounded-2xl border border-[#1E293B]/12 bg-[#F8FAFC]/88 p-1 shadow-sm backdrop-blur-md">
+          <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-2xl border border-[#1E293B]/12 bg-[#F8FAFC]/90 p-1 shadow-sm backdrop-blur-md sm:gap-1">
             <button
               type="button"
               onClick={() => setDialogueOpen((prev) => !prev)}
               aria-label="Abrir ou fechar conversas"
               aria-expanded={dialogueOpen}
               title="Conversas e falas (T)"
-              className={`relative flex h-10 cursor-pointer items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F] ${
+              className={`relative flex h-10 min-w-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F] sm:px-2.5 ${
                 dialogueOpen
                   ? 'bg-[#E07A5F] text-white'
                   : 'text-[#1E293B] hover:bg-[#1E293B]/10'
               }`}
             >
-              <MessageCircle className="h-[16px] w-[16px]" />
+              <MessageCircle className="h-[17px] w-[17px] shrink-0" />
               <span className="hidden sm:inline">Conversas</span>
               {dialogueHistory.length > 0 && (
                 <span
@@ -816,37 +791,43 @@ export default function App() {
               aria-label="Ver comandos"
               aria-expanded={commandsOpen}
               title="Ver comandos (H)"
-              className={`flex h-10 cursor-pointer items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F] ${
+              className={`flex h-10 min-w-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F] sm:px-3 ${
                 commandsOpen
                   ? 'bg-[#E07A5F] text-white'
                   : 'bg-[#1E293B] text-[#F8FAFC] hover:bg-[#334155]'
               }`}
             >
-              <Gamepad2 className="h-[16px] w-[16px]" />
+              <Gamepad2 className="h-[17px] w-[17px] shrink-0" />
               <span className="hidden sm:inline">Comandos</span>
             </button>
 
             <button
               type="button"
-              onClick={handleWhistle}
+              onClick={toggleVerticalFullscreen}
               aria-label={
-                telemetry.dogState === 'sleeping' || telemetry.dogState === 'returning'
-                  ? 'Assoviar para chamar o cachorrinho'
-                  : 'Assoviar para mandar o cachorrinho à casinha'
+                isFullscreen && verticalMode
+                  ? 'Sair da tela inteira vertical'
+                  : 'Jogar em tela inteira vertical'
               }
               title={
-                telemetry.dogState === 'sleeping' || telemetry.dogState === 'returning'
-                  ? 'Chamar cachorrinho (V)'
-                  : 'Voltar para a casinha (V)'
+                isFullscreen && verticalMode
+                  ? 'Sair da tela inteira vertical'
+                  : 'Tela inteira vertical'
               }
-              className={`flex h-10 cursor-pointer items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F] ${
-                telemetry.dogState === 'sleeping' || telemetry.dogState === 'returning'
-                  ? 'bg-[#E07A5F]/15 text-[#9A3412] hover:bg-[#E07A5F]/25'
+              className={`flex h-10 min-w-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F] sm:px-2.5 ${
+                isFullscreen && verticalMode
+                  ? 'bg-[#2B3A4D] text-white'
                   : 'text-[#1E293B] hover:bg-[#1E293B]/10'
               }`}
             >
-              <Dog className="h-[16px] w-[16px]" />
-              <span className="hidden md:inline">Assoviar</span>
+              {isFullscreen && verticalMode ? (
+                <Minimize2 className="h-[17px] w-[17px] shrink-0" />
+              ) : (
+                <Smartphone className="h-[17px] w-[17px] shrink-0" />
+              )}
+              <span className="hidden lg:inline">
+                {isFullscreen && verticalMode ? 'Sair cheia' : 'Vertical'}
+              </span>
             </button>
 
             <button
@@ -854,7 +835,7 @@ export default function App() {
               onClick={handleReset}
               aria-label={`Voltar ${activeName} ao início`}
               title="Reiniciar posição (R)"
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl text-[#334155] transition-colors duration-150 hover:bg-[#1E293B]/10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F]"
+              className="hidden h-10 w-10 cursor-pointer items-center justify-center rounded-xl text-[#334155] transition-colors duration-150 hover:bg-[#1E293B]/10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E07A5F] sm:flex"
             >
               <RotateCcw className="h-[17px] w-[17px]" />
             </button>
@@ -882,7 +863,7 @@ export default function App() {
         </header>
       )}
 
-      {/* Tela inicial limpa com escolha Solo/Multiplayer e Marcos/Noy */}
+      {/* Tela inicial limpa com escolha Solo/Multiplayer, Marcos/Noy e Tela cheia vertical */}
       {mode === 'TITLE_MENU' && (
         <TitleOverlay
           activeCharacterId={characterId}
@@ -892,28 +873,35 @@ export default function App() {
           occupiedSlots={occupiedSlots}
           slotError={slotError}
           copiedInvite={copiedInvite}
+          isFullscreen={isFullscreen}
+          verticalMode={verticalMode}
           onSelectCharacter={handleSelectCharacter}
           onPlayModeChange={handlePlayModeChange}
           onRoomIdChange={handleRoomIdChange}
           onCopyInviteLink={handleCopyInviteLink}
+          onToggleVerticalFullscreen={toggleVerticalFullscreen}
           onStart={handleStart}
         />
       )}
 
       {/* Botão compacto de interação com o balanço (desktop e celular) */}
       {mode === 'PLAYING' && !commandsOpen && telemetry.swingState !== 'idle' && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-24 z-20 flex justify-center sm:bottom-8">
+        <div
+          className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+            extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+          }`}
+        >
           <button
             type="button"
             onClick={handleToggleSwing}
-            className={`pointer-events-auto flex cursor-pointer items-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-semibold shadow-lg backdrop-blur-md transition-transform active:scale-95 ${
+            className={`pointer-events-auto flex min-h-[44px] cursor-pointer items-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-semibold shadow-lg backdrop-blur-md transition-transform active:scale-95 ${
               telemetry.swingState === 'swinging'
                 ? 'border-[#1E293B]/20 bg-[#1E293B]/92 text-white hover:bg-[#334155]'
                 : 'border-[#E07A5F]/40 bg-[#F8FAFC]/95 text-[#0F172A] hover:bg-white'
             }`}
           >
             <span
-              className={`font-mono-tabular rounded-md px-1.5 py-0.5 text-xs font-bold ${
+              className={`font-mono-tabular hidden rounded-md px-1.5 py-0.5 text-xs font-bold sm:inline ${
                 telemetry.swingState === 'swinging'
                   ? 'bg-white/20 text-white'
                   : 'bg-[#E07A5F] text-white'
@@ -932,18 +920,22 @@ export default function App() {
         !crateOpen &&
         telemetry.swingState === 'idle' &&
         telemetry.chairState !== 'idle' && (
-          <div className="pointer-events-none fixed inset-x-0 bottom-24 z-20 flex justify-center sm:bottom-8">
+          <div
+            className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+              extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+            }`}
+          >
             <button
               type="button"
               onClick={handleToggleChair}
-              className={`pointer-events-auto flex cursor-pointer items-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-semibold shadow-lg backdrop-blur-md transition-transform active:scale-95 ${
+              className={`pointer-events-auto flex min-h-[44px] cursor-pointer items-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-semibold shadow-lg backdrop-blur-md transition-transform active:scale-95 ${
                 isSittingChair
                   ? 'border-[#1E293B]/20 bg-[#1E293B]/92 text-white hover:bg-[#334155]'
                   : 'border-[#B45309]/40 bg-[#FFFBEB]/95 text-[#451A03] hover:bg-white'
               }`}
             >
               <span
-                className={`font-mono-tabular rounded-md px-1.5 py-0.5 text-xs font-bold ${
+                className={`font-mono-tabular hidden rounded-md px-1.5 py-0.5 text-xs font-bold sm:inline ${
                   isSittingChair ? 'bg-white/20 text-white' : 'bg-[#B45309] text-white'
                 }`}
               >
@@ -961,7 +953,11 @@ export default function App() {
         !crateOpen &&
         telemetry.swingState === 'idle' &&
         (telemetry.canFish || telemetry.fishingPhase !== 'idle') && (
-          <div className="pointer-events-none fixed inset-x-0 bottom-24 z-20 flex justify-center sm:bottom-8">
+          <div
+            className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+              extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+            }`}
+          >
             <button
               type="button"
               disabled={telemetry.fishingPhase === 'caught'}
@@ -969,7 +965,7 @@ export default function App() {
                 engineRef.current?.unlockAudio();
                 handleTriggerAction('fishing');
               }}
-              className={`pointer-events-auto flex items-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-bold shadow-lg backdrop-blur-md transition-all active:scale-95 ${
+              className={`pointer-events-auto flex min-h-[44px] items-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-bold shadow-lg backdrop-blur-md transition-all active:scale-95 ${
                 telemetry.fishingPhase === 'bite'
                   ? 'animate-bounce cursor-pointer border-[#b45309] bg-[#f59e0b] text-[#1c1917] shadow-[0_0_24px_rgba(245,158,11,0.55)] hover:bg-[#fbbf24]'
                   : telemetry.fishingPhase === 'caught'
@@ -981,7 +977,7 @@ export default function App() {
             >
               {telemetry.fishingPhase !== 'caught' && (
                 <span
-                  className={`font-mono-tabular rounded-md px-1.5 py-0.5 text-xs font-bold ${
+                  className={`font-mono-tabular hidden rounded-md px-1.5 py-0.5 text-xs font-bold sm:inline ${
                     telemetry.fishingPhase === 'bite'
                       ? 'bg-[#1c1917] text-[#fbbf24]'
                       : telemetry.fishingPhase === 'waiting' || telemetry.fishingPhase === 'casting'
@@ -1012,6 +1008,7 @@ export default function App() {
           garden={garden}
           flowerBagTotal={flowers.bagTotal + (flowers.heldBouquet ? 1 : 0)}
           flowerCrateTotal={flowers.crateTotal}
+          extrasOpen={extrasOpen}
           onSelectSeed={handleSelectSeed}
           onPlant={handleGardenPlant}
           onWater={handleGardenWater}
@@ -1029,6 +1026,7 @@ export default function App() {
           canTransfer={playMode === 'multiplayer' && remoteConnected}
           nearRemotePlayer={nearRemotePlayer}
           isMultiplayer={playMode === 'multiplayer'}
+          extrasOpen={extrasOpen}
           hideBottomPrompt={
             telemetry.swingState !== 'idle' ||
             telemetry.chairState !== 'idle' ||
@@ -1043,12 +1041,84 @@ export default function App() {
         />
       )}
 
-      {/* Display touch com joystick 360° + Correr + Pular */}
+      {/* Botão contextual do rádio quando o personagem chega perto dele */}
+      {mode === 'PLAYING' &&
+        !commandsOpen &&
+        !crateOpen &&
+        !radioOpen &&
+        telemetry.swingState === 'idle' &&
+        telemetry.chairState === 'idle' &&
+        telemetry.radioNear && (
+          <div
+            className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+              extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setCommandsOpen(false);
+                setExtrasOpen(false);
+                setRadioOpen(true);
+              }}
+              className="pointer-events-auto flex min-h-[44px] cursor-pointer items-center gap-2 rounded-2xl border border-[#b45309]/50 bg-[#FFFBEB]/95 px-4 py-2.5 text-sm font-bold text-[#451A03] shadow-lg backdrop-blur-md transition-transform active:scale-95 hover:bg-white"
+            >
+              <span className="font-mono-tabular hidden rounded-md bg-[#b45309] px-1.5 py-0.5 text-xs font-bold text-white sm:inline">
+                U
+              </span>
+              <Radio className={`h-4 w-4 text-[#b45309] ${radioPlaying ? 'animate-pulse' : ''}`} />
+              <span>{radioPlaying ? 'Configurar Rádio' : 'Abrir Rádio'}</span>
+            </button>
+          </div>
+        )}
+
+      {/* Barra flutuante de botões extras para celular (não bloqueia caminhar!) */}
+      <MobileExtraActions
+        visible={mode === 'PLAYING' && extrasOpen && !commandsOpen && !crateOpen && !radioOpen}
+        activeAction={telemetry.activeAction}
+        isSwimming={telemetry.isSwimming}
+        canFish={telemetry.canFish}
+        fishingPhase={telemetry.fishingPhase}
+        isFullscreen={isFullscreen}
+        verticalMode={verticalMode}
+        dogState={telemetry.dogState}
+        onTriggerAction={(actionId) => {
+          engineRef.current?.unlockAudio();
+          handleTriggerAction(actionId);
+        }}
+        onClearAction={handleClearAction}
+        onWhistle={handleWhistle}
+        onOpenCrate={handleOpenCrate}
+        onOpenRadio={() => {
+          setExtrasOpen(false);
+          setCommandsOpen(false);
+          setRadioOpen(true);
+        }}
+        radioPlaying={radioPlaying}
+        onToggleDialogue={() => {
+          setAutoStartVoice(false);
+          setDialogueOpen((prev) => !prev);
+        }}
+        onStartVoiceChat={() => {
+          setExtrasOpen(false);
+          setAutoStartVoice(true);
+          setDialogueOpen(true);
+        }}
+        onReset={handleReset}
+        onToggleVerticalFullscreen={toggleVerticalFullscreen}
+        onClose={() => setExtrasOpen(false)}
+      />
+
+      {/* Display touch com joystick 360° + Cão + Extras + Correr + Pular */}
       <TouchControls
-        visible={mode === 'PLAYING' && !commandsOpen && !crateOpen}
+        visible={mode === 'PLAYING' && !commandsOpen && !crateOpen && !radioOpen}
+        extrasOpen={extrasOpen}
+        dogAway={telemetry.dogState === 'sleeping' || telemetry.dogState === 'returning'}
         onMoveVectorChange={handleMoveVector}
         onSprintChange={handleSprintChange}
         onJumpChange={handleJumpChange}
+        onToggleExtras={() => setExtrasOpen((prev) => !prev)}
+        onWhistle={handleWhistle}
         onFirstInteract={handleFirstInteract}
       />
 
@@ -1069,16 +1139,21 @@ export default function App() {
       {/* Balões animados de fala (não bloqueiam controles nem cliques no jogo) */}
       {mode === 'PLAYING' && <DialogueBubbles bubbles={activeBubbles} />}
 
-      {/* Painel retrátil de histórico de conversas e botões de teste */}
+      {/* Painel retrátil de chat (cada personagem fala apenas por si) */}
       {mode === 'PLAYING' && dialogueOpen && !commandsOpen && !crateOpen && (
         <DialogueHistoryPanel
           activeCharacterId={characterId}
           history={dialogueHistory}
+          autoStartVoice={autoStartVoice}
+          onVoiceAutoStarted={() => setAutoStartVoice(false)}
+          onAudioKeepAlive={handleAudioKeepAlive}
           onSendMessage={handleSendDialogue}
-          onSendTestLine={handleSendTestLine}
-          onAlternateTestLine={handleAlternateTestLine}
+          onMessageSentViaEnter={handleMessageSentViaEnter}
           onClearHistory={handleClearDialogue}
-          onClose={() => setDialogueOpen(false)}
+          onClose={() => {
+            setAutoStartVoice(false);
+            setDialogueOpen(false);
+          }}
         />
       )}
 
@@ -1100,9 +1175,32 @@ export default function App() {
       {mode === 'PAUSED' && (
         <PauseModal
           characterName={activeName}
+          isFullscreen={isFullscreen}
+          verticalMode={verticalMode}
+          extrasOpen={extrasOpen}
+          onToggleFullscreen={toggleFullscreen}
+          onToggleVerticalFullscreen={toggleVerticalFullscreen}
+          onToggleExtras={() => {
+            setExtrasOpen((prev) => !prev);
+            applyMode('PLAYING');
+          }}
           onResume={handlePauseToggle}
           onReset={handleReset}
           onReturnTitle={handleReturnTitle}
+        />
+      )}
+
+      {/* Rádio da Vila com até 3 links do YouTube (fica montado para continuar tocando) */}
+      {mode !== 'TITLE_MENU' && (
+        <RadioModal
+          isOpen={radioOpen}
+          onOpen={() => {
+            setCommandsOpen(false);
+            setCrateOpen(false);
+            setRadioOpen(true);
+          }}
+          onClose={() => setRadioOpen(false)}
+          onPlayingChange={handleRadioPlayingChange}
         />
       )}
     </main>

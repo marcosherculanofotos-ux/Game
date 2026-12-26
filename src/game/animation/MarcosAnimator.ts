@@ -19,6 +19,7 @@ export interface RenderPose {
   scaleX: number;
   scaleY: number;
   bobOffsetY: number;
+  rotation?: number;
 }
 
 /**
@@ -220,21 +221,31 @@ export class MarcosAnimator {
         this.scaleY += (1 - this.scaleY) * blend;
 
         const wave = Math.sin(this.animTime * 2.8);
+        const isDancing = this.activeAction === 'dance';
+        const beatPhase = this.actionTime * 8.4;
+        const danceHop = isDancing ? -Math.abs(Math.sin(beatPhase)) * 9.5 : 0;
+        const danceTilt = isDancing ? Math.sin(beatPhase * 0.5) * 0.14 : 0;
+        const danceSquash = isDancing ? Math.cos(beatPhase * 2) * 0.055 : 0;
+        const danceFlip = isDancing ? Math.sin(beatPhase * 0.25) < 0 : false;
+
         const bobOffsetY =
           this.activeAction === 'fishing' && callbacks?.fishingBobOffsetY !== undefined
             ? callbacks.fishingBobOffsetY
-            : this.activeAction === 'cheer'
-              ? Math.abs(Math.sin(this.actionTime * 7.5)) * -4.0
-              : this.activeAction === 'swimming'
-                ? Math.sin(this.actionTime * 5.2) * 2.2
-                : this.activeAction === 'carrying' && speed > 18
-                  ? Math.abs(Math.sin(this.actionTime * 9.0)) * -2.2
-                  : wave * -0.4;
+            : isDancing
+              ? danceHop
+              : this.activeAction === 'cheer'
+                ? Math.abs(Math.sin(this.actionTime * 7.5)) * -4.0
+                : this.activeAction === 'swimming'
+                  ? Math.sin(this.actionTime * 5.2) * 2.2
+                  : this.activeAction === 'carrying' && speed > 18
+                    ? Math.abs(Math.sin(this.actionTime * 9.0)) * -2.2
+                    : wave * -0.4;
 
         const nativeFacing = frame.nativeFacing ?? meta.defaultFacing;
-        const flipX =
-          (isFacingLeft && nativeFacing === 'right') ||
-          (isFacingRight && nativeFacing === 'left');
+        const flipX = isDancing
+          ? danceFlip
+          : (isFacingLeft && nativeFacing === 'right') ||
+            (isFacingRight && nativeFacing === 'left');
 
         return {
           state: speed > 14 ? 'walk' : 'idle',
@@ -243,9 +254,10 @@ export class MarcosAnimator {
           spriteScale: this.character.spriteScale * (frame.scale ?? 1),
           fallbackBodyColor: this.character.fallbackBodyColor,
           flipX,
-          scaleX: this.scaleX,
-          scaleY: this.scaleY,
+          scaleX: this.scaleX + danceSquash,
+          scaleY: this.scaleY - danceSquash,
           bobOffsetY,
+          rotation: danceTilt,
         };
       }
     }

@@ -63,16 +63,16 @@ export function CrateInventoryModal({
       aria-modal="true"
       aria-label="Inventário da Caixa de Hortaliças"
       onClick={onClose}
-      className="fixed inset-0 z-40 flex items-center justify-center bg-[#1c0f06]/65 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-40 flex items-end justify-center bg-[#1c0f06]/65 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl overflow-hidden rounded-3xl border-[3px] border-[#6b3a17] bg-[#f7ebd2] text-[#3a1f0d] shadow-[0_24px_60px_rgba(12,6,2,0.6)]"
+        className="mobile-dock-enter safe-area-bottom flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl border-[3px] border-[#6b3a17] bg-[#f7ebd2] text-[#3a1f0d] shadow-[0_24px_60px_rgba(12,6,2,0.6)] sm:rounded-3xl sm:pb-0"
       >
         {/* Cabeçalho estilo madeira rústica */}
-        <div className="flex items-center justify-between gap-3 border-b-2 border-[#6b3a17]/40 bg-gradient-to-r from-[#5a3014] via-[#75401d] to-[#5a3014] px-5 py-3.5 text-[#fef3c7]">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b-2 border-[#6b3a17]/40 bg-gradient-to-r from-[#5a3014] via-[#75401d] to-[#5a3014] px-4 py-3 text-[#fef3c7] sm:px-5 sm:py-3.5">
           <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#fbbf24]/45 bg-[#3b1d09]/70 shadow-inner">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[#fbbf24]/45 bg-[#3b1d09]/70 shadow-inner sm:h-12 sm:w-12">
               <img
                 src={CRATE_META.src}
                 alt="Caixa de Hortaliças"
@@ -94,14 +94,14 @@ export function CrateInventoryModal({
             type="button"
             onClick={onClose}
             aria-label="Fechar caixa"
-            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-[#fef3c7]/20 bg-[#3b1d09]/60 text-[#fef3c7] transition-colors hover:bg-[#3b1d09]"
+            className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-[#fef3c7]/20 bg-[#3b1d09]/60 text-[#fef3c7] transition-colors hover:bg-[#3b1d09] sm:h-9 sm:w-9"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Corpo com Mochila e Caixa lado a lado */}
-        <div className="grid max-h-[70dvh] grid-cols-1 gap-4 overflow-y-auto p-5 sm:grid-cols-2">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 sm:grid-cols-2 sm:p-5">
           {/* Painel: Mochila */}
           <section className="flex flex-col rounded-2xl border-2 border-[#c8a878] bg-[#fff8ea] p-3.5 shadow-inner">
             <div className="mb-3 flex items-center justify-between gap-2 border-b border-[#d6b98d]/70 pb-2">
@@ -466,7 +466,7 @@ export function CrateInventoryModal({
         </div>
 
         {/* Rodapé discreto */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#c8a878]/60 bg-[#edd9b2] px-5 py-2.5 text-[11px] font-medium text-[#6b3a17]">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[#c8a878]/60 bg-[#edd9b2] px-4 py-2.5 text-[11px] font-medium text-[#6b3a17] sm:px-5">
           <span>
             Peixes vão direto para a caixa · Buquês podem ficar na mão, na caixa, na mesa ou no piquenique.
           </span>

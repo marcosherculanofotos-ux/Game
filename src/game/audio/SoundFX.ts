@@ -31,6 +31,7 @@ export class SoundFX {
   private seagullUsedFallback = false;
   private readonly seagullMaxVol = 0.22;
   private unlocked = false;
+  private radioPlaying = false;
 
   public unlock(): void {
     if (this.ctx) {
@@ -51,7 +52,7 @@ export class SoundFX {
     this.muted = !this.muted;
     if (this.music) {
       this.music.muted = this.muted;
-      if (this.muted) {
+      if (this.muted || this.radioPlaying) {
         this.music.pause();
       } else {
         this.music.volume = this.musicVolume;
@@ -393,13 +394,39 @@ export class SoundFX {
   }
 
   private startMusic(): void {
-    if (this.muted) return;
+    if (this.muted || this.radioPlaying) return;
     const audio = this.ensureMusic();
     if (!audio) return;
     audio.muted = false;
     audio.volume = this.musicVolume;
     if (audio.paused) {
       void audio.play().catch(() => {});
+    }
+  }
+
+  /** Pausa a música ambiente enquanto o rádio do YouTube está tocando e retoma ao parar */
+  public setRadioPlaying(playing: boolean): void {
+    if (this.radioPlaying === playing) return;
+    this.radioPlaying = playing;
+    if (playing) {
+      if (this.music && !this.music.paused) {
+        this.music.pause();
+      }
+    } else if (!this.muted && this.unlocked) {
+      this.startMusic();
+    }
+  }
+
+  /** Garante que a música ambiente continue tocando caso o foco de áudio do microfone tente pausá-la */
+  public keepMusicAlive(): void {
+    if (this.muted || !this.unlocked) return;
+    if (this.ctx && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    if (!this.radioPlaying && this.music && this.music.paused) {
+      this.music.muted = false;
+      this.music.volume = this.musicVolume;
+      void this.music.play().catch(() => {});
     }
   }
 
@@ -1038,5 +1065,32 @@ export class SoundFX {
     chime.start(now + 0.04);
     chime.stop(now + 0.24);
   }
+
+  /** Som leve, suave e fofo ao enviar uma mensagem pelo teclado (Enter) sem interromper o áudio do jogo */
+  public playMessageSent(): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const bell = (delay: number, startFreq: number, endFreq: number, dur: number, vol: number) => {
+      if (!this.ctx) return;
+      const t = now + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(startFreq, t);
+      osc.frequency.exponentialRampToValueAtTime(endFreq, t + dur);
+      gain.gain.setValueAtTime(0.0008, t);
+      gain.gain.linearRampToValueAtTime(vol, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    };
+
+    bell(0.0, 587.33, 659.25, 0.11, 0.048);
+    bell(0.055, 880.0, 987.77, 0.16, 0.032);
+  }
 }
+
 

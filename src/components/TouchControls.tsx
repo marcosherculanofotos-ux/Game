@@ -1,26 +1,34 @@
-import { ArrowUp, Zap } from 'lucide-react';
+import { ArrowUp, Dog, LayoutGrid, Zap } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 interface TouchControlsProps {
   visible: boolean;
+  extrasOpen?: boolean;
+  dogAway?: boolean;
   onMoveVectorChange: (x: number, y: number) => void;
   onSprintChange: (active: boolean) => void;
   onJumpChange: (active: boolean) => void;
+  onToggleExtras?: () => void;
+  onWhistle?: () => void;
   onFirstInteract?: () => void;
 }
 
-const MAX_STICK_RADIUS = 42;
+const MAX_STICK_RADIUS = 38;
 
 /**
- * Display touch responsivo para celular (visão de cima estilo Harvest Moon / Zelda):
- * - Joystick virtual analógico 360° (inclinar pouco = andar, inclinar até a borda = correr).
- * - Botões independentes multi-touch de Correr e Pular (permite mover + pular ao mesmo tempo).
+ * Display touch responsivo para celular (vertical e horizontal):
+ * - Joystick virtual analógico 360° apenas para caminhar (correr é somente pelo botão Correr).
+ * - Botões independentes multi-touch de Correr, Pular, Assoviar e acesso rápido aos Extras.
  */
 export function TouchControls({
   visible,
+  extrasOpen = false,
+  dogAway = false,
   onMoveVectorChange,
   onSprintChange,
   onJumpChange,
+  onToggleExtras,
+  onWhistle,
   onFirstInteract,
 }: TouchControlsProps) {
   const [stickOffset, setStickOffset] = useState({ x: 0, y: 0 });
@@ -211,16 +219,16 @@ export function TouchControls({
         onPointerCancel={handleStickPointerEnd}
         onLostPointerCapture={handleStickPointerEnd}
         onContextMenu={(e) => e.preventDefault()}
-        className={`touch-control-surface pointer-events-auto relative flex h-[126px] w-[126px] items-center justify-center rounded-full border transition-colors duration-100 sm:h-[138px] sm:w-[138px] ${
+        className={`touch-control-surface pointer-events-auto relative flex h-[108px] w-[108px] items-center justify-center rounded-full border backdrop-blur-[2px] transition-colors duration-100 sm:h-[132px] sm:w-[132px] ${
           stickActive
-            ? 'border-[#F8FAFC]/80 bg-[#1E293B]/38'
-            : 'border-[#F8FAFC]/45 bg-[#1E293B]/24'
+            ? 'border-[#F8FAFC]/85 bg-[#1E293B]/42'
+            : 'border-[#F8FAFC]/50 bg-[#1E293B]/28'
         }`}
       >
         {/* Cruz discreta de orientação 4 direções */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-4 flex items-center justify-center opacity-30"
+          className="pointer-events-none absolute inset-3.5 flex items-center justify-center opacity-30"
         >
           <div className="absolute h-full w-px bg-[#F8FAFC]" />
           <div className="absolute h-px w-full bg-[#F8FAFC]" />
@@ -232,53 +240,102 @@ export function TouchControls({
           style={{
             transform: `translate3d(${stickOffset.x}px, ${stickOffset.y}px, 0)`,
           }}
-          className={`pointer-events-none h-14 w-14 rounded-full border transition-colors duration-75 ${
+          className={`pointer-events-none h-12 w-12 rounded-full border transition-colors duration-75 sm:h-14 sm:w-14 ${
             stickActive
-              ? 'border-[#F8FAFC] bg-[#F8FAFC]/88 shadow-md'
-              : 'border-[#F8FAFC]/65 bg-[#F8FAFC]/52'
+              ? 'border-[#F8FAFC] bg-[#F8FAFC]/90 shadow-md'
+              : 'border-[#F8FAFC]/70 bg-[#F8FAFC]/56'
           }`}
         />
       </div>
 
-      {/* Botões de ação multi-touch independentes (Correr + Pular) */}
-      <div className="pointer-events-auto flex items-end gap-3">
-        <button
-          type="button"
-          aria-label="Correr"
-          aria-pressed={sprintPressed}
-          onPointerDown={handleSprintPointerDown}
-          onPointerUp={handleSprintPointerEnd}
-          onPointerCancel={handleSprintPointerEnd}
-          onLostPointerCapture={handleSprintPointerEnd}
-          onContextMenu={(e) => e.preventDefault()}
-          className={`touch-control-surface motion-safe-transition flex h-16 w-16 flex-col items-center justify-center rounded-full border transition-transform duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F] sm:h-[70px] sm:w-[70px] ${
-            sprintPressed
-              ? 'scale-92 border-[#F8FAFC]/95 bg-[#334155]/90 text-white'
-              : 'border-[#F8FAFC]/40 bg-[#1E293B]/28 text-[#F8FAFC]/90'
-          }`}
-        >
-          <Zap className="h-5 w-5 stroke-[2.2]" />
-          <span className="mt-0.5 text-[10px] font-medium">Correr</span>
-        </button>
+      {/* Grupo ergonômico direito: atalhos rápidos (Assoviar + Extras) acima de Correr + Pular */}
+      <div className="pointer-events-auto flex flex-col items-end gap-2">
+        {(onWhistle || onToggleExtras) && (
+          <div className="flex items-center gap-2">
+            {onWhistle && (
+              <button
+                type="button"
+                aria-label="Assoviar para o cachorrinho"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onFirstInteract?.();
+                  onWhistle();
+                }}
+                className={`touch-control-surface motion-safe-transition flex h-11 min-w-[44px] cursor-pointer items-center justify-center gap-1 rounded-full border px-3 text-[11px] font-semibold backdrop-blur-[2px] transition-all duration-120 active:scale-95 ${
+                  dogAway
+                    ? 'border-[#FDBA74]/80 bg-[#9A3412]/72 text-[#FFF7ED]'
+                    : 'border-[#F8FAFC]/45 bg-[#1E293B]/38 text-[#F8FAFC]'
+                }`}
+              >
+                <Dog className="h-4 w-4 shrink-0" />
+                <span className="hidden min-[380px]:inline">Cão</span>
+              </button>
+            )}
 
-        <button
-          type="button"
-          aria-label="Pular"
-          aria-pressed={jumpPressed}
-          onPointerDown={handleJumpPointerDown}
-          onPointerUp={handleJumpPointerEnd}
-          onPointerCancel={handleJumpPointerEnd}
-          onLostPointerCapture={handleJumpPointerEnd}
-          onContextMenu={(e) => e.preventDefault()}
-          className={`touch-control-surface motion-safe-transition flex h-20 w-20 flex-col items-center justify-center rounded-full border transition-transform duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F] sm:h-[86px] sm:w-[86px] ${
-            jumpPressed
-              ? 'scale-92 border-[#F8FAFC]/95 bg-[#E07A5F]/92 text-white'
-              : 'border-[#F8FAFC]/42 bg-[#1E293B]/32 text-[#F8FAFC]/92'
-          }`}
-        >
-          <ArrowUp className="h-7 w-7 stroke-[2.4]" />
-          <span className="mt-0.5 text-[11px] font-medium">Pular</span>
-        </button>
+            {onToggleExtras && (
+              <button
+                type="button"
+                aria-label={extrasOpen ? 'Fechar botões extras' : 'Abrir botões extras'}
+                aria-pressed={extrasOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onFirstInteract?.();
+                  onToggleExtras();
+                }}
+                className={`touch-control-surface motion-safe-transition flex h-11 min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3.5 text-[11px] font-bold backdrop-blur-[2px] transition-all duration-120 active:scale-95 ${
+                  extrasOpen
+                    ? 'border-[#F8FAFC] bg-[#E07A5F] text-white shadow-md'
+                    : 'border-[#F8FAFC]/50 bg-[#1E293B]/45 text-[#F8FAFC]'
+                }`}
+              >
+                <LayoutGrid className="h-4 w-4 shrink-0" />
+                <span>Extras</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-end gap-2.5 sm:gap-3">
+          <button
+            type="button"
+            aria-label="Correr"
+            aria-pressed={sprintPressed}
+            onPointerDown={handleSprintPointerDown}
+            onPointerUp={handleSprintPointerEnd}
+            onPointerCancel={handleSprintPointerEnd}
+            onLostPointerCapture={handleSprintPointerEnd}
+            onContextMenu={(e) => e.preventDefault()}
+            className={`touch-control-surface motion-safe-transition flex h-[54px] w-[54px] flex-col items-center justify-center rounded-full border backdrop-blur-[2px] transition-transform duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F] sm:h-[68px] sm:w-[68px] ${
+              sprintPressed
+                ? 'scale-92 border-[#F8FAFC]/95 bg-[#334155]/92 text-white'
+                : 'border-[#F8FAFC]/45 bg-[#1E293B]/32 text-[#F8FAFC]/95'
+            }`}
+          >
+            <Zap className="h-[18px] w-[18px] stroke-[2.2] sm:h-5 sm:w-5" />
+            <span className="mt-0.5 text-[10px] leading-none font-semibold">Correr</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="Pular"
+            aria-pressed={jumpPressed}
+            onPointerDown={handleJumpPointerDown}
+            onPointerUp={handleJumpPointerEnd}
+            onPointerCancel={handleJumpPointerEnd}
+            onLostPointerCapture={handleJumpPointerEnd}
+            onContextMenu={(e) => e.preventDefault()}
+            className={`touch-control-surface motion-safe-transition flex h-[68px] w-[68px] flex-col items-center justify-center rounded-full border backdrop-blur-[2px] transition-transform duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F] sm:h-[82px] sm:w-[82px] ${
+              jumpPressed
+                ? 'scale-92 border-[#F8FAFC]/95 bg-[#E07A5F]/94 text-white'
+                : 'border-[#F8FAFC]/48 bg-[#1E293B]/36 text-[#F8FAFC]/95'
+            }`}
+          >
+            <ArrowUp className="h-6 w-6 stroke-[2.4] sm:h-7 sm:w-7" />
+            <span className="mt-0.5 text-[10px] leading-none font-semibold sm:text-[11px]">
+              Pular
+            </span>
+          </button>
+        </div>
       </div>
     </div>
   );

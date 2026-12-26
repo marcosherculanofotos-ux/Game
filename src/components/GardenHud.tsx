@@ -10,6 +10,7 @@ interface GardenHudProps {
   garden: GardenSnapshot;
   flowerBagTotal?: number;
   flowerCrateTotal?: number;
+  extrasOpen?: boolean;
   onSelectSeed: (seed: VeggieType) => void;
   onPlant: () => void;
   onWater: () => void;
@@ -24,6 +25,7 @@ export function GardenHud({
   garden,
   flowerBagTotal = 0,
   flowerCrateTotal = 0,
+  extrasOpen = false,
   onSelectSeed,
   onPlant,
   onWater,
@@ -41,9 +43,13 @@ export function GardenHud({
   const totalBagItems = garden.bagTotal + flowerBagTotal;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-20 z-20 flex flex-col items-center gap-2 px-3 sm:bottom-6">
-      {/* Barra compacta contextual da horta (só aparece quando o jogador está perto da horta ou da caixa) */}
-      <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 rounded-2xl border-2 border-[#78350f]/55 bg-[#29170b]/90 px-3 py-2 text-[#fef3c7] shadow-xl backdrop-blur-md">
+    <div
+      className={`pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center gap-2 px-2.5 sm:px-3 ${
+        extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[136px] sm:bottom-6'
+      }`}
+    >
+      {/* Barra compacta contextual da horta (rolável horizontalmente no celular) */}
+      <div className="no-scrollbar pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-2xl border-2 border-[#78350f]/55 bg-[#29170b]/92 px-3 py-2 text-[#fef3c7] shadow-xl backdrop-blur-md sm:flex-wrap sm:justify-center">
         {/* Status compacto do canteiro selecionado */}
         {garden.nearGarden && target && (
           <div className="flex items-center gap-2 border-r border-[#fef3c7]/15 pr-2.5">
@@ -108,11 +114,11 @@ export function GardenHud({
               <button
                 type="button"
                 onClick={onPlant}
-                className="ml-1 flex h-9 cursor-pointer items-center gap-1.5 rounded-xl bg-[#16a34a] px-3 text-xs font-bold text-white shadow-sm transition-colors hover:bg-[#15803d] active:scale-95"
+                className="ml-1 flex h-11 cursor-pointer items-center gap-1.5 rounded-xl bg-[#16a34a] px-3.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-[#15803d] active:scale-95 sm:h-9 sm:px-3"
               >
                 <Sprout className="h-4 w-4" />
                 <span>Plantar {selectedSeedMeta.label}</span>
-                <kbd className="rounded bg-white/20 px-1 py-0.5 font-mono text-[10px]">Z</kbd>
+                <kbd className="hidden rounded bg-white/20 px-1 py-0.5 font-mono text-[10px] sm:inline">Z</kbd>
               </button>
             )}
           </div>
@@ -125,24 +131,24 @@ export function GardenHud({
               <button
                 type="button"
                 onClick={onHarvest}
-                className="flex h-9 cursor-pointer items-center gap-1.5 rounded-xl bg-[#eab308] px-3 text-xs font-bold text-[#29170b] shadow-sm transition-colors hover:bg-[#facc15] active:scale-95"
+                className="flex h-11 cursor-pointer items-center gap-1.5 rounded-xl bg-[#eab308] px-3.5 text-xs font-bold text-[#29170b] shadow-sm transition-colors hover:bg-[#facc15] active:scale-95 sm:h-9 sm:px-3"
               >
                 <Wheat className="h-4 w-4" />
                 <span>Colher</span>
-                <kbd className="rounded bg-[#29170b]/15 px-1 py-0.5 font-mono text-[10px]">X</kbd>
+                <kbd className="hidden rounded bg-[#29170b]/15 px-1 py-0.5 font-mono text-[10px] sm:inline">X</kbd>
               </button>
             ) : !target.watered ? (
               <button
                 type="button"
                 onClick={onWater}
-                className="flex h-9 cursor-pointer items-center gap-1.5 rounded-xl bg-[#0284c7] px-3 text-xs font-bold text-white shadow-sm transition-colors hover:bg-[#0369a1] active:scale-95"
+                className="flex h-11 cursor-pointer items-center gap-1.5 rounded-xl bg-[#0284c7] px-3.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-[#0369a1] active:scale-95 sm:h-9 sm:px-3"
               >
                 <Droplets className="h-4 w-4" />
                 <span>Regar</span>
-                <kbd className="rounded bg-white/20 px-1 py-0.5 font-mono text-[10px]">G</kbd>
+                <kbd className="hidden rounded bg-white/20 px-1 py-0.5 font-mono text-[10px] sm:inline">G</kbd>
               </button>
             ) : (
-              <span className="flex h-9 items-center gap-1.5 rounded-xl bg-[#0c4a6e]/70 px-3 text-xs font-semibold text-[#bae6fd]">
+              <span className="flex h-11 items-center gap-1.5 rounded-xl bg-[#0c4a6e]/70 px-3 text-xs font-semibold text-[#bae6fd] sm:h-9">
                 <Droplets className="h-3.5 w-3.5" />
                 Crescendo…
               </span>
@@ -152,7 +158,7 @@ export function GardenHud({
               type="button"
               onClick={onRemove}
               title={`Remover ${targetMeta?.label ?? 'planta'} deste canteiro`}
-              className="flex h-9 cursor-pointer items-center gap-1 rounded-xl border border-[#f87171]/40 bg-[#7f1d1d]/75 px-2.5 text-xs font-semibold text-[#fecaca] transition-colors hover:bg-[#991b1b] active:scale-95"
+              className="flex h-11 cursor-pointer items-center gap-1 rounded-xl border border-[#f87171]/40 bg-[#7f1d1d]/75 px-3 text-xs font-semibold text-[#fecaca] transition-colors hover:bg-[#991b1b] active:scale-95 sm:h-9 sm:px-2.5"
             >
               <Trash2 className="h-3.5 w-3.5" />
               <span>Remover</span>
@@ -164,7 +170,7 @@ export function GardenHud({
         <button
           type="button"
           onClick={onOpenCrate}
-          className="flex h-9 cursor-pointer items-center gap-1.5 rounded-xl border border-[#fbbf24]/50 bg-[#92400e] px-3 text-xs font-bold text-[#fef3c7] shadow-sm transition-colors hover:bg-[#b45309] active:scale-95"
+          className="flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-[#fbbf24]/50 bg-[#92400e] px-3.5 text-xs font-bold text-[#fef3c7] shadow-sm transition-colors hover:bg-[#b45309] active:scale-95 sm:h-9 sm:px-3"
         >
           <Package className="h-4 w-4 text-[#fde68a]" />
           <span>Caixa ({totalCrateItems})</span>

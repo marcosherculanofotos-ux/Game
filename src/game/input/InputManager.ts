@@ -35,6 +35,7 @@ export class InputManager {
   private onWhistle?: () => void;
   private onFlowerInteract?: () => void;
   private onDialogueToggle?: () => void;
+  private onRadioToggle?: () => void;
 
   private boundKeyDown: (e: KeyboardEvent) => void;
   private boundKeyUp: (e: KeyboardEvent) => void;
@@ -52,6 +53,7 @@ export class InputManager {
     onWhistle?: () => void;
     onFlowerInteract?: () => void;
     onDialogueToggle?: () => void;
+    onRadioToggle?: () => void;
   }) {
     this.onPauseToggle = options?.onPauseToggle;
     this.onStartShortcut = options?.onStartShortcut;
@@ -63,6 +65,7 @@ export class InputManager {
     this.onWhistle = options?.onWhistle;
     this.onFlowerInteract = options?.onFlowerInteract;
     this.onDialogueToggle = options?.onDialogueToggle;
+    this.onRadioToggle = options?.onRadioToggle;
 
     this.boundKeyDown = this.handleKeyDown.bind(this);
     this.boundKeyUp = this.handleKeyUp.bind(this);
@@ -157,8 +160,6 @@ export class InputManager {
 
     const kbX = (this.keyRight ? 1 : 0) - (this.keyLeft ? 1 : 0);
     const kbY = (this.keyDown ? 1 : 0) - (this.keyUp ? 1 : 0);
-    const touchMag = Math.hypot(this.touchVecX, this.touchVecY);
-    const stickTriggersSprint = touchMag >= 0.82;
 
     let moveX = kbX + this.touchVecX;
     let moveY = kbY + this.touchVecY;
@@ -181,7 +182,7 @@ export class InputManager {
     return {
       moveX,
       moveY,
-      sprintHeld: this.keySprint || this.touchSprint || stickTriggersSprint,
+      sprintHeld: this.keySprint || this.touchSprint,
       jumpHeld,
       jumpJustPressed,
       jumpJustReleased,
@@ -253,6 +254,11 @@ export class InputManager {
 
     if (e.code === 'KeyF') {
       this.onFlowerInteract?.();
+      return;
+    }
+
+    if (e.code === 'KeyU') {
+      this.onRadioToggle?.();
       return;
     }
 

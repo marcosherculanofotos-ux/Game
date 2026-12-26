@@ -103,7 +103,7 @@ export class PlayerPhysics {
       s.jumpBufferTimer = Math.max(0, s.jumpBufferTimer - dt);
     }
 
-    // 1. Vetor de entrada e modo corrida (Shift / botão Correr / inclinação forte do joystick)
+    // 1. Vetor de entrada e modo corrida (somente Shift ou botão Correr)
     const inputMag = Math.hypot(input.moveX, input.moveY);
     const hasInput = inputMag > 0.04;
     s.isSprinting = hasInput && input.sprintHeld;

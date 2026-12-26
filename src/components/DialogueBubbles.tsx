@@ -15,7 +15,7 @@ export function DialogueBubbles({ bubbles }: DialogueBubblesProps) {
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 bottom-28 z-20 flex flex-col items-center gap-2 px-3 sm:bottom-10 sm:items-start sm:px-5"
+      className="pointer-events-none fixed inset-x-0 bottom-[168px] z-20 flex flex-col items-center gap-2 px-3 sm:bottom-10 sm:items-start sm:px-5"
     >
       {bubbles.map((bubble) => {
         const visual = DIALOGUE_VISUALS[bubble.characterId];

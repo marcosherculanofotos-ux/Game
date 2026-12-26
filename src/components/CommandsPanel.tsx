@@ -6,6 +6,7 @@ import {
   Droplets,
   Fish,
   Gift,
+  Music2,
   Package,
   PartyPopper,
   Shirt,
@@ -49,16 +50,19 @@ const ACTION_ICONS: Record<CharacterActionId, typeof Fish> = {
   watering: Droplets,
   harvesting: Wheat,
   planting: Sprout,
+  dance: Music2,
 };
 
 const MOVEMENT_SHORTCUTS = [
   { key: 'WASD / Setas', label: 'Mover' },
   { key: 'Shift', label: 'Correr' },
   { key: 'Espaço', label: 'Pular' },
-  { key: 'B', label: 'Balançar' },
-  { key: 'F', label: 'Colher / pôr / entregar flores' },
+  { key: 'C', label: 'Dança feliz' },
+  { key: 'U', label: 'Rádio YouTube' },
+  { key: 'B', label: 'Interagir' },
+  { key: 'F', label: 'Flores / buquê' },
   { key: 'V', label: 'Assoviar' },
-  { key: 'T', label: 'Conversas / falas' },
+  { key: 'T', label: 'Chat / voz' },
   { key: 'R', label: 'Voltar ao início' },
   { key: 'H / K', label: 'Comandos' },
   { key: 'M', label: 'Som' },
@@ -85,40 +89,46 @@ export function CommandsPanel({
       aria-modal="true"
       aria-label={`Comandos de ${characterName}`}
       onClick={onClose}
-      className="fixed inset-0 z-40 flex items-end justify-center bg-[#0F172A]/35 p-3 backdrop-blur-[2px] sm:items-center sm:p-5"
+      className="fixed inset-0 z-40 flex items-end justify-center bg-[#0F172A]/40 backdrop-blur-[2px] sm:items-center sm:p-5"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[84dvh] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl border border-[#1E293B]/12 bg-[#F8FAFC] shadow-xl"
+        className="mobile-dock-enter safe-area-bottom flex max-h-[86dvh] w-full max-w-[540px] flex-col overflow-hidden rounded-t-3xl border border-[#1E293B]/12 bg-[#F8FAFC] shadow-2xl sm:rounded-2xl sm:pb-0"
       >
+        <div
+          aria-hidden="true"
+          className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-[#CBD5E1] sm:hidden"
+        />
+
         {/* Cabeçalho do painel */}
-        <div className="flex items-center justify-between border-b border-[#1E293B]/10 px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-[#1E293B]/10 px-4 py-3 sm:px-5 sm:py-3.5">
           <div>
             <h2 className="font-display text-lg font-bold leading-tight text-[#1E293B]">
               Comandos — {characterName}
             </h2>
             <p className="text-xs text-[#64748B]">
-              Toque em qualquer ação ou use a tecla de atalho
+              <span className="sm:hidden">Toque em qualquer ação para executar</span>
+              <span className="hidden sm:inline">Toque em qualquer ação ou use a tecla de atalho</span>
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Fechar comandos"
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl text-[#475569] transition-colors hover:bg-[#1E293B]/10 hover:text-[#1E293B] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F]"
+            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl text-[#475569] transition-colors hover:bg-[#1E293B]/10 hover:text-[#1E293B] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E07A5F]"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Conteúdo rolável */}
-        <div className="overflow-y-auto px-5 py-4">
-          {/* Movimentação */}
-          <section>
-            <h3 className="text-[11px] font-semibold tracking-wider text-[#64748B] uppercase">
+        <div className="thin-scrollbar min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-y-contain px-4 py-3.5 [-webkit-overflow-scrolling:touch] sm:px-5 sm:py-4">
+          {/* Movimentação (exibida acima no desktop; no celular as ações ficam logo no topo para o polegar) */}
+          <section className="mb-4 hidden sm:block">
+            <h3 className="text-[11px] font-semibold tracking-wider text-[#64748B]">
               Movimentação e atalhos
             </h3>
-            <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            <div className="mt-2 grid grid-cols-4 gap-1.5">
               {MOVEMENT_SHORTCUTS.map((item) => (
                 <div
                   key={item.key}
@@ -134,9 +144,9 @@ export function CommandsPanel({
           </section>
 
           {/* Todas as ações e sprites */}
-          <section className="mt-4">
+          <section>
             <div className="flex items-center justify-between">
-              <h3 className="text-[11px] font-semibold tracking-wider text-[#64748B] uppercase">
+              <h3 className="text-[11px] font-semibold tracking-wide text-[#64748B]">
                 Ações e sprites ({CHARACTER_ACTION_LIST.length})
               </h3>
               {activeAction && !isSwimming && (
@@ -146,7 +156,7 @@ export function CommandsPanel({
                     onClearAction();
                     onClose();
                   }}
-                  className="cursor-pointer rounded-lg bg-[#1E293B]/8 px-2.5 py-1 text-[11px] font-semibold text-[#1E293B] transition-colors hover:bg-[#1E293B]/15"
+                  className="min-h-[34px] cursor-pointer rounded-lg bg-[#1E293B]/8 px-3 py-1 text-[11px] font-semibold text-[#1E293B] transition-colors hover:bg-[#1E293B]/15"
                 >
                   Parar ação atual
                 </button>

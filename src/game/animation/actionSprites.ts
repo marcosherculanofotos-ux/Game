@@ -166,6 +166,16 @@ export const CHARACTER_ACTION_LIST: CharacterActionMeta[] = [
     loop: false,
     defaultFacing: 'right',
   },
+  {
+    id: 'dance',
+    label: 'Dança feliz',
+    keyLabel: 'C',
+    keyCode: 'KeyC',
+    description: 'Dança alegremente no ritmo da música (permite andar)',
+    fps: 5.4,
+    loop: true,
+    allowMove: true,
+  },
 ];
 
 export const CHARACTER_ACTION_MAP: Record<CharacterActionId, CharacterActionMeta> =
@@ -288,6 +298,14 @@ export const MARCOS_ACTION_FRAMES: Record<CharacterActionId, SpriteFrameMeta[]> 
     { id: 'm_plant_02', src: `${M_BASE}/marcos_garden/plant_02.png`, width: 97, height: 145, nativeFacing: 'right' },
     { id: 'm_plant_03', src: `${M_BASE}/marcos_garden/plant_03.png`, width: 99, height: 143, nativeFacing: 'right' },
   ],
+  dance: [
+    { id: 'm_dance_01', src: `${M_BASE}/cheer_01_a6ffd972.png`, width: 116, height: 175, scale: 1.08 },
+    { id: 'm_dance_02', src: `${M_BASE}/cheer_02_3a157627.png`, width: 117, height: 172, scale: 1.08 },
+    { id: 'm_dance_03', src: `${M_BASE}/waking_up_stretching_02_c87a36da.png`, width: 143, height: 157 },
+    { id: 'm_dance_04', src: `${M_BASE}/cheer_03_c81d0a7d.png`, width: 107, height: 174, scale: 1.08 },
+    { id: 'm_dance_05', src: `${M_BASE}/cheer_02_3a157627.png`, width: 117, height: 172, scale: 1.08 },
+    { id: 'm_dance_06', src: `${M_BASE}/waking_up_stretching_03_c2956046.png`, width: 107, height: 175 },
+  ],
 };
 
 /** Todos os sprites de ações especiais da Noy (dimensões reais medidas dos PNGs) */
@@ -386,5 +404,13 @@ export const CLARA_ACTION_FRAMES: Record<CharacterActionId, SpriteFrameMeta[]> =
     { id: 'c_plant_01', src: `${M_BASE}/clara_garden/plant_01.png`, width: 89, height: 170, nativeFacing: 'right' },
     { id: 'c_plant_02', src: `${M_BASE}/clara_garden/plant_02.png`, width: 84, height: 163, nativeFacing: 'right' },
     { id: 'c_plant_03', src: `${M_BASE}/clara_garden/plant_03.png`, width: 84, height: 155, nativeFacing: 'right' },
+  ],
+  dance: [
+    { id: 'c_dance_01', src: `${C_BASE}/cheer_01.png`, width: 116, height: 164 },
+    { id: 'c_dance_02', src: `${C_BASE}/cheer_02.png`, width: 118, height: 164 },
+    { id: 'c_dance_03', src: `${C_BASE}/waking_up_02.png`, width: 144, height: 154 },
+    { id: 'c_dance_04', src: `${C_BASE}/cheer_03.png`, width: 109, height: 161 },
+    { id: 'c_dance_05', src: `${C_BASE}/cheer_02.png`, width: 118, height: 164 },
+    { id: 'c_dance_06', src: `${C_BASE}/waking_up_03.png`, width: 110, height: 173 },
   ],
 };

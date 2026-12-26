@@ -51,6 +51,7 @@ import { createInitialFlowerState, type FlowerWorldState } from './flowers';
 import { createInitialSeagullState, type SeagullState } from './seagull';
 import { createInitialSwingState, type TreeSwingState } from './treeSwing';
 import { HOUSE_MARCOS_META, PIER_META, PROP_SRCS, SEAMLESS_TILE_SRCS, VEG_SRCS } from './worldAssets';
+import { VILLAGE_RADIO_META } from './villageRadio';
 
 const CAMP_SCALE = 0.42;
 
@@ -283,6 +284,7 @@ export function createWorldMap(characterId: CharacterId = 'marcos'): GeneratedWo
   // 6. Caixa de madeira sólida e espantalho/regador ao lado da horta pixel art
   solidRects.push({ ...CRATE_META.solidRect });
   solidRects.push({ ...SCARECROW_META.solidRect });
+  solidRects.push({ ...VILLAGE_RADIO_META.solidRect });
 
   // 6b. Coqueiros na grama logo após a divisa da areia (apenas a base do tronco é sólida)
   const palmTrees = createPalmTrees();
