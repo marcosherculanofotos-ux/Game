@@ -12,6 +12,7 @@ import type {
 
 export interface MultiplayerCallbacks {
   onStatusChange?: (status: ConnectionStatus) => void;
+  onError?: (message: string) => void;
   onRoomState?: (room: RoomSnapshot) => void;
   onSlotClaimed?: (characterId: CharacterId, room: RoomSnapshot) => void;
   onSlotRejected?: (characterId: CharacterId, reason: string, room: RoomSnapshot) => void;
@@ -23,18 +24,25 @@ export interface MultiplayerCallbacks {
   onFlowerTransferRejected?: (id: string, reason: string) => void;
 }
 
+export function sanitizeRoomId(raw: string | null | undefined): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 24);
+  return cleaned || 'vila';
+}
+
 export function getInitialRoomId(): string {
   if (typeof window === 'undefined') return 'vila';
   const params = new URLSearchParams(window.location.search);
-  const raw = params.get('room') ?? 'vila';
-  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24);
-  return cleaned || 'vila';
+  return sanitizeRoomId(params.get('room'));
 }
 
 export function buildRoomShareUrl(roomId: string): string {
   if (typeof window === 'undefined') return '';
   const url = new URL(window.location.href);
-  url.searchParams.set('room', roomId);
+  url.searchParams.set('room', sanitizeRoomId(roomId));
   return url.toString();
 }
 
@@ -48,13 +56,11 @@ function createClientId(): string {
 type LocalStatePayload = Omit<RemotePlayerState, 'characterId' | 'updatedAt'>;
 
 /**
- * Cliente multiplayer em tempo real com transporte duplo:
- * - Primário: WebSocket (/ws)
- * - Fallback automático: HTTP Sync (/api/mp/sync + /api/mp/action)
- *
- * Ambos compartilham exatamente o mesmo estado autoritativo das salas no servidor,
- * garantindo que dois jogadores (PC ou celular, link dev ou link compartilhado)
- * consigam jogar, interagir, trocar flores e conversar sem ficar presos em "Reconectando...".
+ * Cliente multiplayer em tempo real com conexão instantânea:
+ * - Conecta imediatamente via HTTP Sync (/api/mp/sync + /api/mp/action) em ~30ms
+ *   para nunca ficar preso em "Conectando..." em celulares ou proxies.
+ * - Tenta fazer upgrade silencioso para WebSocket (/ws) em segundo plano usando
+ *   o mesmo clientId; se o proxy bloquear WebSocket, continua suavemente em HTTP.
  */
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
@@ -64,10 +70,10 @@ export class MultiplayerClient {
   private shouldReconnect = false;
   private transport: 'none' | 'ws' | 'http' = 'none';
   private httpConnected = false;
-  private wsConnectTimer: number | null = null;
   private httpPollTimer: number | null = null;
   private httpSyncInFlight = false;
   private httpFailures = 0;
+  private wsUpgradeTimer: number | null = null;
   private claimedCharacter: CharacterId | null = null;
   private lastSendAt = 0;
   private lastStateSignature = '';
@@ -99,9 +105,7 @@ export class MultiplayerClient {
   }
 
   public connect(roomId?: string): void {
-    this.roomId =
-      (roomId ?? getInitialRoomId()).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) ||
-      'vila';
+    this.roomId = sanitizeRoomId(roomId ?? getInitialRoomId());
     this.sessionSeq += 1;
     this.shouldReconnect = true;
     this.resetSyncTracking();
@@ -113,12 +117,21 @@ export class MultiplayerClient {
       window.addEventListener('pagehide', this.pageHideBound);
     }
 
+    this.transport = 'http';
     this.callbacks.onStatusChange?.('connecting');
-    this.tryWebSocket(this.sessionSeq);
+
+    // Conecta imediatamente via HTTP (sem esperar timeout de WebSocket!)
+    void this.runHttpSync(this.sessionSeq);
+
+    // Tenta upgrade silencioso para WebSocket em segundo plano para latência mínima
+    const seq = this.sessionSeq;
+    this.wsUpgradeTimer = window.setTimeout(() => {
+      this.tryWebSocketUpgrade(seq);
+    }, 350);
   }
 
   public disconnect(): void {
-    const hadHttp = this.transport === 'http' && this.httpConnected;
+    const hadSession = this.transport === 'http' && this.httpConnected;
     this.sessionSeq += 1;
     this.shouldReconnect = false;
     this.transport = 'none';
@@ -132,7 +145,7 @@ export class MultiplayerClient {
       window.removeEventListener('pagehide', this.pageHideBound);
     }
 
-    if (hadHttp) {
+    if (hadSession) {
       this.sendLeaveBeacon();
     }
 
@@ -140,6 +153,9 @@ export class MultiplayerClient {
     this.callbacks.onStatusChange?.('disconnected');
   }
 
+  /**
+   * Entra na sala imediatamente (funciona mesmo se o usuário clicar enquanto ainda está conectando).
+   */
   public claimSlot(
     characterId: CharacterId,
     initialState?: LocalStatePayload,
@@ -148,7 +164,11 @@ export class MultiplayerClient {
     if (initialState) {
       this.pendingLocalState = initialState;
     }
-    this.send({ type: 'slot:claim', characterId, initialState });
+    if (this.transport === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'slot:claim', characterId, initialState }));
+      return;
+    }
+    void this.sendHttpAction({ type: 'slot:claim', characterId, initialState });
   }
 
   public releaseSlot(): void {
@@ -159,8 +179,9 @@ export class MultiplayerClient {
   }
 
   public sendPlayerState(state: LocalStatePayload): void {
-    if (!this.isConnected() || !this.claimedCharacter) return;
+    if (!this.claimedCharacter) return;
     this.pendingLocalState = state;
+    if (!this.isConnected()) return;
 
     if (this.transport === 'http') {
       // No modo HTTP o loop adaptativo (~140ms) envia sempre o estado mais recente
@@ -211,46 +232,30 @@ export class MultiplayerClient {
     this.httpSyncInFlight = false;
   }
 
-  private tryWebSocket(seq: number): void {
+  private tryWebSocketUpgrade(seq: number): void {
     if (typeof window === 'undefined') return;
     if (!this.shouldReconnect || seq !== this.sessionSeq) return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws?room=${encodeURIComponent(this.roomId)}&clientId=${encodeURIComponent(this.clientId)}`;
 
-    let settled = false;
-    const fallbackToHttp = () => {
-      if (settled || seq !== this.sessionSeq || !this.shouldReconnect) return;
-      settled = true;
-      this.clearWsTimer();
-      this.closeSocket();
-      this.startHttpTransport(seq);
-    };
-
-    // Se o proxy/rede bloquear WebSocket, muda para HTTP em até 1.5s automaticamente
-    this.wsConnectTimer = window.setTimeout(fallbackToHttp, 1500);
-
     try {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
-      this.transport = 'ws';
 
       ws.onopen = () => {
         if (seq !== this.sessionSeq || !this.shouldReconnect) {
           ws.close();
           return;
         }
-        settled = true;
-        this.clearWsTimer();
+        // Upgrade concluído com sucesso! Pausa o polling HTTP e usa WebSocket direto
+        this.transport = 'ws';
         this.httpConnected = false;
+        this.clearHttpTimer();
         this.callbacks.onStatusChange?.('connected');
-        if (this.claimedCharacter) {
-          this.send({
-            type: 'slot:claim',
-            characterId: this.claimedCharacter,
-            initialState: this.pendingLocalState ?? undefined,
-          });
-        }
       };
 
       ws.onmessage = (event) => {
@@ -266,35 +271,23 @@ export class MultiplayerClient {
 
       ws.onclose = () => {
         if (seq !== this.sessionSeq) return;
+        const wasActiveWs = this.transport === 'ws';
         this.ws = null;
-        if (!settled) {
-          fallbackToHttp();
-          return;
+        if (wasActiveWs && this.shouldReconnect) {
+          // Se o WebSocket caiu depois de ativo, volta silenciosamente para HTTP
+          this.transport = 'http';
+          this.clearHttpTimer();
+          void this.runHttpSync(seq);
         }
-        // Se WS abriu antes e caiu depois, troca suavemente para HTTP sync
-        if (this.shouldReconnect) {
-          this.startHttpTransport(seq);
-        } else {
-          this.callbacks.onStatusChange?.('disconnected');
-        }
+        // Se falhou apenas na tentativa de upgrade, ignora em silêncio — HTTP já está rodando!
       };
 
       ws.onerror = () => {
-        if (seq !== this.sessionSeq) return;
-        if (!settled) {
-          fallbackToHttp();
-        }
+        // Silencioso: HTTP sync continua funcionando normalmente
       };
     } catch {
-      fallbackToHttp();
+      // Silencioso: HTTP sync continua funcionando normalmente
     }
-  }
-
-  private startHttpTransport(seq: number): void {
-    if (!this.shouldReconnect || seq !== this.sessionSeq) return;
-    this.transport = 'http';
-    this.clearHttpTimer();
-    void this.runHttpSync(seq);
   }
 
   private scheduleNextHttpSync(seq: number): void {
@@ -339,8 +332,21 @@ export class MultiplayerClient {
       });
 
       if (!response.ok) {
+        if (response.status === 404 || response.status === 405) {
+          this.callbacks.onError?.(
+            'Servidor multiplayer indisponível neste link. Use o link publicado mais recente.',
+          );
+        }
         throw new Error(`HTTP ${response.status}`);
       }
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        this.callbacks.onError?.(
+          'Servidor multiplayer indisponível neste link. Use o link publicado mais recente.',
+        );
+        throw new Error('Non-JSON response');
+      }
+
       const data = (await response.json()) as { ok?: boolean; room?: RoomSnapshot };
       if (!this.shouldReconnect || this.transport !== 'http' || seq !== this.sessionSeq) {
         return;
@@ -391,7 +397,23 @@ export class MultiplayerClient {
           action,
         }),
       });
-      if (!response.ok) return;
+      if (!response.ok) {
+        if (action.type === 'slot:claim') {
+          this.claimedCharacter = null;
+          this.callbacks.onError?.('Não foi possível entrar na sala agora. Tente novamente.');
+        }
+        return;
+      }
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        if (action.type === 'slot:claim') {
+          this.claimedCharacter = null;
+          this.callbacks.onError?.(
+            'Servidor multiplayer indisponível neste link. Use o link publicado mais recente.',
+          );
+        }
+        return;
+      }
       const data = (await response.json()) as {
         ok?: boolean;
         reply?: ServerToClientMessage | null;
@@ -399,7 +421,7 @@ export class MultiplayerClient {
       };
       if (!this.shouldReconnect || seq !== this.sessionSeq) return;
 
-      if (!this.httpConnected) {
+      if (!this.httpConnected && this.transport === 'http') {
         this.httpConnected = true;
         this.callbacks.onStatusChange?.('connected');
       }
@@ -410,7 +432,10 @@ export class MultiplayerClient {
         this.applyHttpRoomSnapshot(data.room);
       }
     } catch {
-      // Próximo sync mantém o estado atualizado
+      if (action.type === 'slot:claim' && seq === this.sessionSeq) {
+        this.claimedCharacter = null;
+        this.callbacks.onError?.('Sem conexão com a sala. Verifique a internet e tente novamente.');
+      }
     }
   }
 
@@ -438,7 +463,7 @@ export class MultiplayerClient {
       this.callbacks.onDialogueCleared?.();
     }
 
-    // Novas mensagens recebidas disparam o balão animado antes do syncRoomSnapshot deduplicar
+    // Dispara balões animados de novas mensagens antes do syncRoomSnapshot deduplicar
     for (const msg of history) {
       if (!this.seenDialogueIds.has(msg.id)) {
         this.seenDialogueIds.add(msg.id);
@@ -515,9 +540,7 @@ export class MultiplayerClient {
       this.ws.send(JSON.stringify(msg));
       return;
     }
-    if (this.transport === 'http') {
-      void this.sendHttpAction(msg);
-    }
+    void this.sendHttpAction(msg);
   }
 
   private sendLeaveBeacon(): void {
@@ -547,13 +570,6 @@ export class MultiplayerClient {
     }
   }
 
-  private clearWsTimer(): void {
-    if (this.wsConnectTimer !== null) {
-      window.clearTimeout(this.wsConnectTimer);
-      this.wsConnectTimer = null;
-    }
-  }
-
   private clearHttpTimer(): void {
     if (this.httpPollTimer !== null) {
       window.clearTimeout(this.httpPollTimer);
@@ -561,8 +577,15 @@ export class MultiplayerClient {
     }
   }
 
+  private clearWsUpgradeTimer(): void {
+    if (this.wsUpgradeTimer !== null) {
+      window.clearTimeout(this.wsUpgradeTimer);
+      this.wsUpgradeTimer = null;
+    }
+  }
+
   private clearTimers(): void {
-    this.clearWsTimer();
     this.clearHttpTimer();
+    this.clearWsUpgradeTimer();
   }
 }

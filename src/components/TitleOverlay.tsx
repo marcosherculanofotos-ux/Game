@@ -11,6 +11,7 @@ interface TitleOverlayProps {
   occupiedSlots: Record<CharacterId, boolean>;
   slotError: string | null;
   copiedInvite: boolean;
+  isJoining?: boolean;
   isFullscreen?: boolean;
   verticalMode?: boolean;
   onSelectCharacter: (id: CharacterId) => void;
@@ -58,6 +59,7 @@ export function TitleOverlay({
   occupiedSlots,
   slotError,
   copiedInvite,
+  isJoining = false,
   isFullscreen = false,
   verticalMode = false,
   onSelectCharacter,
@@ -73,14 +75,14 @@ export function TitleOverlay({
   const bothOccupied = isMultiplayer && occupiedSlots.marcos && occupiedSlots.noy;
   const activeSlotOccupied = isMultiplayer && occupiedSlots[activeCharacterId];
   const isStartDisabled =
-    isMultiplayer && (connectionStatus !== 'connected' || bothOccupied || activeSlotOccupied);
+    isMultiplayer && (bothOccupied || activeSlotOccupied || isJoining);
 
   const connectionLabel =
     connectionStatus === 'connected'
       ? 'Sala conectada'
       : connectionStatus === 'connecting'
         ? 'Conectando...'
-        : 'Reconectando...';
+        : 'Pronta para entrar';
 
   return (
     <div className="safe-area-hud safe-area-bottom pointer-events-none fixed inset-0 z-30 flex flex-col items-center justify-center sm:justify-start sm:pt-[6vh]">
@@ -186,6 +188,12 @@ export function TitleOverlay({
                 value={roomId}
                 maxLength={24}
                 onChange={(e) => onRoomIdChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !isStartDisabled) {
+                    e.preventDefault();
+                    onStart();
+                  }
+                }}
                 placeholder="vila"
                 className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-2 font-mono text-sm font-semibold text-[#0F172A] focus:border-[#E07A5F] focus:outline-none sm:py-1.5 sm:text-xs"
               />
@@ -209,7 +217,7 @@ export function TitleOverlay({
               </button>
             </div>
             <p className="text-[10px] text-[#64748B]">
-              Outra pessoa entra na mesma sala e joga com o personagem livre.
+              Crie um nome de sala, copie o link e envie para a outra pessoa entrar com o personagem livre.
             </p>
           </div>
         )}
@@ -294,8 +302,8 @@ export function TitleOverlay({
         >
           {bothOccupied
             ? 'Sala cheia (2/2)'
-            : isMultiplayer && connectionStatus !== 'connected'
-              ? 'Conectando à sala...'
+            : isJoining
+              ? 'Entrando na sala...'
               : `Jogar com ${activeCharacter.name}`}
         </button>
 

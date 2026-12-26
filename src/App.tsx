@@ -143,6 +143,7 @@ export default function App() {
     noy: false,
   });
   const [slotError, setSlotError] = useState<string | null>(null);
+  const [isJoiningSlot, setIsJoiningSlot] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [remoteConnected, setRemoteConnected] = useState(false);
   const [nearRemotePlayer, setNearRemotePlayer] = useState(false);
@@ -303,13 +304,28 @@ export default function App() {
 
     const timer = window.setTimeout(() => {
       const existing = mpClientRef.current;
+      if (existing && existing.getRoomId() === cleanedRoom) {
+        return;
+      }
       if (existing) {
         existing.disconnect();
       }
       const client = new MultiplayerClient({
-        onStatusChange: (status) => setConnectionStatus(status),
+        onStatusChange: (status) => {
+          setConnectionStatus(status);
+          if (status === 'connected') {
+            setSlotError((prev) =>
+              prev && prev.includes('Aguardando conexão') ? null : prev,
+            );
+          }
+        },
+        onError: (msg) => {
+          setIsJoiningSlot(false);
+          setSlotError(msg);
+        },
         onRoomState: (room) => syncRoomSnapshot(room),
         onSlotClaimed: (claimedId, room) => {
+          setIsJoiningSlot(false);
           setSlotError(null);
           characterIdRef.current = claimedId;
           setCharacterId(claimedId);
@@ -322,6 +338,7 @@ export default function App() {
           }
         },
         onSlotRejected: (_rejectedId, reason, room) => {
+          setIsJoiningSlot(false);
           setSlotError(reason);
           syncRoomSnapshot(room);
         },
@@ -366,10 +383,11 @@ export default function App() {
       });
       mpClientRef.current = client;
       client.connect(cleanedRoom);
-    }, 180);
+    }, 260);
 
     return () => {
       window.clearTimeout(timer);
+      setIsJoiningSlot(false);
       if (mpClientRef.current) {
         mpClientRef.current.disconnect();
         mpClientRef.current = null;
@@ -420,8 +438,27 @@ export default function App() {
     const cleaned = roomId.trim() || 'vila';
     const url = buildRoomShareUrl(cleaned);
     if (!url) return;
+
+    const fallbackCopy = () => {
+      try {
+        const el = document.createElement('textarea');
+        el.value = url;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.left = '-9999px';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+      } catch {
+        // Sem ação
+      }
+    };
+
     if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(url).catch(() => {});
+      navigator.clipboard.writeText(url).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
     }
     setCopiedInvite(true);
     if (copyTimerRef.current !== null) {
@@ -512,18 +549,80 @@ export default function App() {
   const handleStart = useCallback(() => {
     engineRef.current?.unlockAudio();
     if (playModeRef.current === 'multiplayer') {
-      const client = mpClientRef.current;
-      if (!client || !client.isConnected()) {
-        setSlotError('Aguardando conexão com a sala multiplayer...');
-        return;
+      const cleanedRoom =
+        roomId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || 'vila';
+      let client = mpClientRef.current;
+      if (!client) {
+        // Se o usuário clicou antes do debounce criar o cliente, força reconexão imediata
+        setSlotError(null);
+        setIsJoiningSlot(true);
+        const instantClient = new MultiplayerClient({
+          onStatusChange: (status) => setConnectionStatus(status),
+          onError: (msg) => {
+            setIsJoiningSlot(false);
+            setSlotError(msg);
+          },
+          onRoomState: (room) => syncRoomSnapshot(room),
+          onSlotClaimed: (claimedId, room) => {
+            setIsJoiningSlot(false);
+            setSlotError(null);
+            characterIdRef.current = claimedId;
+            setCharacterId(claimedId);
+            engineRef.current?.setCharacter(claimedId);
+            syncRoomSnapshot(room);
+            applyMode('PLAYING');
+            const snap = engineRef.current?.getLocalStateSnapshot();
+            if (snap) instantClient.sendPlayerState(snap);
+          },
+          onSlotRejected: (_rejectedId, reason, room) => {
+            setIsJoiningSlot(false);
+            setSlotError(reason);
+            syncRoomSnapshot(room);
+          },
+          onRemotePlayerState: (state: RemotePlayerState) => {
+            if (state.characterId === characterIdRef.current) return;
+            engineRef.current?.setRemotePlayer(state);
+            setRemoteConnected(true);
+          },
+          onRemotePlayerLeft: (leftId) => {
+            if (leftId === characterIdRef.current) return;
+            engineRef.current?.setRemotePlayer(null);
+            setRemoteConnected(false);
+            setNearRemotePlayer(false);
+          },
+          onDialogueMessage: (msg) => pushDialogueMessage(msg),
+          onDialogueCleared: () => clearDialogueLocal(),
+          onFlowerTransferred: (transfer) => {
+            if (seenTransferIdsRef.current.has(transfer.id)) return;
+            seenTransferIdsRef.current.add(transfer.id);
+            const myId = characterIdRef.current;
+            if (transfer.fromCharacterId === myId) {
+              const recipientName = CHARACTER_MAP[transfer.toCharacterId].name;
+              engineRef.current?.consumeTransferredBouquet(transfer.flowerType, recipientName);
+              engineRef.current?.celebrateRemoteFlowerReceipt(
+                transfer.toCharacterId,
+                transfer.flowerType,
+              );
+            } else if (transfer.toCharacterId === myId) {
+              engineRef.current?.receiveTransferredBouquet(transfer.flowerType);
+            }
+          },
+          onFlowerTransferRejected: (_id, reason) => {
+            engineRef.current?.showInfoPopup(reason, '#fca5a5');
+          },
+        });
+        mpClientRef.current = instantClient;
+        instantClient.connect(cleanedRoom);
+        client = instantClient;
       }
       setSlotError(null);
+      setIsJoiningSlot(true);
       const snapshot = engineRef.current?.getLocalStateSnapshot();
       client.claimSlot(characterIdRef.current, snapshot);
       return;
     }
     applyMode('PLAYING');
-  }, [applyMode]);
+  }, [applyMode, roomId, syncRoomSnapshot, pushDialogueMessage, clearDialogueLocal]);
 
   const handleOpenCrate = useCallback(() => {
     if (modeRef.current !== 'PLAYING') return;
@@ -873,6 +972,7 @@ export default function App() {
           occupiedSlots={occupiedSlots}
           slotError={slotError}
           copiedInvite={copiedInvite}
+          isJoining={isJoiningSlot}
           isFullscreen={isFullscreen}
           verticalMode={verticalMode}
           onSelectCharacter={handleSelectCharacter}
