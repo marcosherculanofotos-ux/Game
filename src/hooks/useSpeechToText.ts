@@ -86,6 +86,31 @@ function mapGetUserMediaError(err: unknown): { message: string; denied: boolean 
   return { message: 'Não foi possível acessar o microfone agora.', denied: false };
 }
 
+export async function requestBrowserMicPermission(): Promise<{
+  granted: boolean;
+  denied: boolean;
+  error: string | null;
+}> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    return { granted: true, denied: false, error: null };
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    // Libera as faixas imediatamente para o SpeechRecognition assumir o microfone sem conflito
+    stream.getTracks().forEach((track) => track.stop());
+    return { granted: true, denied: false, error: null };
+  } catch (err) {
+    const { message, denied } = mapGetUserMediaError(err);
+    return { granted: false, denied, error: message };
+  }
+}
+
 interface UseSpeechToTextOptions {
   lang?: string;
   onTranscript: (fullText: string) => void;
@@ -177,31 +202,21 @@ export function useSpeechToText({
   }, []);
 
   const requestMicPermission = useCallback(async (): Promise<boolean> => {
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      // Sem MediaDevices disponível: deixa o próprio SpeechRecognition pedir permissão
-      return true;
-    }
     setIsRequestingPermission(true);
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      // Libera as faixas imediatamente para o SpeechRecognition assumir o microfone sem conflito
-      stream.getTracks().forEach((track) => track.stop());
-      setPermissionState('granted');
-      window.setTimeout(() => onAudioFocusChangeRef.current?.(), 100);
-      return true;
-    } catch (err) {
-      const { message, denied } = mapGetUserMediaError(err);
-      if (denied) {
+      const result = await requestBrowserMicPermission();
+      if (result.granted) {
+        setPermissionState('granted');
+        window.setTimeout(() => onAudioFocusChangeRef.current?.(), 100);
+        return true;
+      }
+      if (result.denied) {
         setPermissionState('denied');
       }
-      setError(message);
+      if (result.error) {
+        setError(result.error);
+      }
       return false;
     } finally {
       setIsRequestingPermission(false);

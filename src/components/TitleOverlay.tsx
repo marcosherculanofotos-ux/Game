@@ -1,7 +1,8 @@
-import { Check, Copy, Minimize2, Smartphone, User, Users } from 'lucide-react';
+import { Check, Copy, Mic, MicOff, Minimize2, Smartphone, User, Users } from 'lucide-react';
 import { CHARACTER_LIST, CHARACTER_MAP } from '../game/animation/characters';
 import type { ConnectionStatus, PlaySessionMode } from '../game/multiplayer/types';
 import type { CharacterId } from '../game/types';
+import type { MicPermissionState } from '../hooks/useSpeechToText';
 
 interface TitleOverlayProps {
   activeCharacterId: CharacterId;
@@ -14,11 +15,15 @@ interface TitleOverlayProps {
   isJoining?: boolean;
   isFullscreen?: boolean;
   verticalMode?: boolean;
+  micPermissionState?: MicPermissionState;
+  micRequesting?: boolean;
+  micSupported?: boolean;
   onSelectCharacter: (id: CharacterId) => void;
   onPlayModeChange: (mode: PlaySessionMode) => void;
   onRoomIdChange: (id: string) => void;
   onCopyInviteLink: () => void;
   onToggleVerticalFullscreen?: () => void;
+  onRequestMicPermission?: () => void;
   onStart: () => void;
 }
 
@@ -62,11 +67,15 @@ export function TitleOverlay({
   isJoining = false,
   isFullscreen = false,
   verticalMode = false,
+  micPermissionState = 'unknown',
+  micRequesting = false,
+  micSupported = false,
   onSelectCharacter,
   onPlayModeChange,
   onRoomIdChange,
   onCopyInviteLink,
   onToggleVerticalFullscreen,
+  onRequestMicPermission,
   onStart,
 }: TitleOverlayProps) {
   const activeCharacter = CHARACTER_MAP[activeCharacterId];
@@ -326,6 +335,33 @@ export function TitleOverlay({
               <>
                 <Smartphone className="h-4 w-4" />
                 <span>Tela inteira vertical (celular)</span>
+              </>
+            )}
+          </button>
+        )}
+
+        {onRequestMicPermission && micSupported && micPermissionState !== 'granted' && (
+          <button
+            type="button"
+            disabled={micRequesting}
+            onClick={onRequestMicPermission}
+            className={`mt-2 flex min-h-[38px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 py-1.5 text-xs font-semibold transition-colors active:scale-98 disabled:opacity-60 ${
+              micPermissionState === 'denied'
+                ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                : 'border-[#E07A5F]/40 bg-[#FFF5F2] text-[#9A3412] hover:bg-[#FFE8E0]'
+            }`}
+          >
+            {micPermissionState === 'denied' ? (
+              <>
+                <MicOff className="h-3.5 w-3.5" />
+                <span>Microfone bloqueado — liberar no cadeado</span>
+              </>
+            ) : (
+              <>
+                <Mic className="h-3.5 w-3.5" />
+                <span>
+                  {micRequesting ? 'Pedindo permissão...' : 'Permitir microfone (chat de voz)'}
+                </span>
               </>
             )}
           </button>

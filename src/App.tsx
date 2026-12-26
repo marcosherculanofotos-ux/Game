@@ -27,6 +27,10 @@ import { RadioModal } from './components/RadioModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
 import { useFullscreen } from './hooks/useFullscreen';
+import {
+  requestBrowserMicPermission,
+  type MicPermissionState,
+} from './hooks/useSpeechToText';
 import { CHARACTER_ACTION_MAP } from './game/animation/actionSprites';
 import { CHARACTER_MAP } from './game/animation/characters';
 import {
@@ -157,6 +161,13 @@ export default function App() {
   const [autoStartVoice, setAutoStartVoice] = useState(false);
   const [dialogueHistory, setDialogueHistory] = useState<DialogueMessage[]>([]);
   const [activeBubbles, setActiveBubbles] = useState<DialogueMessage[]>([]);
+  const [micPermissionState, setMicPermissionState] =
+    useState<MicPermissionState>('unknown');
+  const [micRequesting, setMicRequesting] = useState(false);
+  const micAutoAskedRef = useRef(false);
+  const micSupported =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia);
 
   const mpClientRef = useRef<MultiplayerClient | null>(null);
   const bubbleTimersRef = useRef<Map<string, number>>(new Map());
@@ -207,6 +218,47 @@ export default function App() {
   useEffect(() => {
     engineRef.current?.setInputBlocked(commandsOpen || crateOpen || radioOpen);
   }, [commandsOpen, crateOpen, radioOpen]);
+
+  // Monitora permissão do microfone em sites reais (onde metadata.json não atua)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) return;
+    let active = true;
+    let statusRef: PermissionStatus | null = null;
+    const onChange = () => {
+      if (!active || !statusRef) return;
+      setMicPermissionState(statusRef.state as MicPermissionState);
+    };
+    navigator.permissions
+      .query({ name: 'microphone' as PermissionName })
+      .then((status) => {
+        if (!active) return;
+        statusRef = status;
+        setMicPermissionState(status.state as MicPermissionState);
+        status.addEventListener('change', onChange);
+      })
+      .catch(() => {
+        // Navegador não suporta consulta de permissão 'microphone'
+      });
+    return () => {
+      active = false;
+      statusRef?.removeEventListener('change', onChange);
+    };
+  }, []);
+
+  const handleRequestMicPermission = useCallback(async () => {
+    if (!micSupported) return;
+    setMicRequesting(true);
+    try {
+      const result = await requestBrowserMicPermission();
+      if (result.granted) {
+        setMicPermissionState('granted');
+      } else if (result.denied) {
+        setMicPermissionState('denied');
+      }
+    } finally {
+      setMicRequesting(false);
+    }
+  }, [micSupported]);
 
   const clearBubbleTimers = useCallback(() => {
     bubbleTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -651,6 +703,15 @@ export default function App() {
 
   const handleStart = useCallback(() => {
     engineRef.current?.unlockAudio();
+    if (
+      micSupported &&
+      !micAutoAskedRef.current &&
+      micPermissionState !== 'granted' &&
+      micPermissionState !== 'denied'
+    ) {
+      micAutoAskedRef.current = true;
+      void handleRequestMicPermission();
+    }
     if (playModeRef.current === 'multiplayer') {
       const cleanedRoom =
         roomId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || 'vila';
@@ -766,7 +827,16 @@ export default function App() {
       return;
     }
     applyMode('PLAYING');
-  }, [applyMode, roomId, syncRoomSnapshot, pushDialogueMessage, clearDialogueLocal]);
+  }, [
+    applyMode,
+    roomId,
+    syncRoomSnapshot,
+    pushDialogueMessage,
+    clearDialogueLocal,
+    micSupported,
+    micPermissionState,
+    handleRequestMicPermission,
+  ]);
 
   const handleOpenCrate = useCallback(() => {
     if (modeRef.current !== 'PLAYING') return;
@@ -1138,11 +1208,15 @@ export default function App() {
           isJoining={isJoiningSlot}
           isFullscreen={isFullscreen}
           verticalMode={verticalMode}
+          micPermissionState={micPermissionState}
+          micRequesting={micRequesting}
+          micSupported={micSupported}
           onSelectCharacter={handleSelectCharacter}
           onPlayModeChange={handlePlayModeChange}
           onRoomIdChange={handleRoomIdChange}
           onCopyInviteLink={handleCopyInviteLink}
           onToggleVerticalFullscreen={toggleVerticalFullscreen}
+          onRequestMicPermission={() => void handleRequestMicPermission()}
           onStart={handleStart}
         />
       )}

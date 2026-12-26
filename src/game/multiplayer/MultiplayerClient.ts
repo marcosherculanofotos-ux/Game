@@ -11,7 +11,7 @@ import type {
   WorldActionEvent,
   WorldActionPayload,
 } from './types';
-import { PeerRoomTransport } from './PeerRoomTransport';
+import { RelayRoomTransport } from './RelayRoomTransport';
 import { ServerRoomTransport } from './ServerRoomTransport';
 
 export interface MultiplayerCallbacks {
@@ -105,8 +105,9 @@ async function detectRoomBackend(roomId: string): Promise<boolean> {
  * Cliente multiplayer híbrido e automático:
  * - Em ambientes com servidor Express (`/api/room-status` retornando JSON, ex: preview/Node),
  *   usa WebSocket (`/ws`) com fallback HTTP (`/api/mp/sync`) — conexão imediata e sem falhas de NAT.
- * - Em hospedagens estáticas sem servidor (ex: Vercel `https://noymarcos.vercel.app/`),
- *   usa PeerJS WebRTC P2P com reconexão estável, tolerância anti-flicker, chat confirmado e rádio sincronizado.
+ * - Em hospedagens estáticas sem servidor (ex: Vercel `https://calfarm3.vercel.app/`),
+ *   usa RelayRoomTransport via WebSocket TLS (MQTT 3.1.1 com EMQX/HiveMQ e Last Will automático) —
+ *   zero erros de NAT/4G, zero trava de sala ocupada e sincronia em tempo real.
  */
 export class MultiplayerClient {
   private roomId = 'vila';
@@ -142,7 +143,7 @@ export class MultiplayerClient {
       if (this.destroyed || seq !== this.connectSeq) return;
       const transport: ActiveTransport = hasBackend
         ? new ServerRoomTransport(this.callbacks)
-        : new PeerRoomTransport(this.callbacks);
+        : new RelayRoomTransport(this.callbacks);
       this.transport = transport;
       transport.connect(this.roomId);
 
