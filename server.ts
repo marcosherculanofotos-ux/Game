@@ -33,19 +33,32 @@ interface DialogueMessage {
   timestamp: number;
 }
 
+interface FlowerTransferEvent {
+  id: string;
+  fromCharacterId: CharacterId;
+  toCharacterId: CharacterId;
+  flowerType: 'pinkFlower' | 'whiteFlower';
+  timestamp: number;
+}
+
 interface ClientConn {
-  ws: WebSocket;
+  id: string;
+  transport: 'ws' | 'http';
+  ws: WebSocket | null;
   roomId: string;
   characterId: CharacterId | null;
   alive: boolean;
+  lastSeenAt: number;
 }
 
 interface RoomState {
   roomId: string;
-  clients: Set<ClientConn>;
+  clients: Map<string, ClientConn>;
   slotOwners: Record<CharacterId, ClientConn | null>;
   players: Record<CharacterId, RemotePlayerState | null>;
   dialogueHistory: DialogueMessage[];
+  dialogueEpoch: number;
+  recentTransfers: FlowerTransferEvent[];
   seenDialogueIds: Set<string>;
   seenTransferIds: Set<string>;
 }
@@ -54,6 +67,9 @@ const PORT = 3000;
 const HOST = '0.0.0.0';
 const MAX_DIALOGUE_HISTORY = 200;
 const MAX_DIALOGUE_LENGTH = 240;
+const TRANSFER_TTL_MS = 60_000;
+const HTTP_CLIENT_TIMEOUT_MS = 12_000;
+const WS_CLIENT_TIMEOUT_MS = 30_000;
 const WORLD_HALF_W = 2450;
 const WORLD_HALF_H = 1650;
 
@@ -78,15 +94,25 @@ function sanitizeRoomId(raw: string | null | undefined): string {
   return cleaned || 'vila';
 }
 
+function sanitizeClientId(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (cleaned.length >= 4) return cleaned;
+  }
+  return `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function getOrCreateRoom(roomId: string): RoomState {
   let room = rooms.get(roomId);
   if (!room) {
     room = {
       roomId,
-      clients: new Set<ClientConn>(),
+      clients: new Map<string, ClientConn>(),
       slotOwners: { marcos: null, noy: null },
       players: { marcos: null, noy: null },
       dialogueHistory: [],
+      dialogueEpoch: 0,
+      recentTransfers: [],
       seenDialogueIds: new Set<string>(),
       seenTransferIds: new Set<string>(),
     };
@@ -95,7 +121,15 @@ function getOrCreateRoom(roomId: string): RoomState {
   return room;
 }
 
+function pruneRecentTransfers(room: RoomState): void {
+  const cutoff = Date.now() - TRANSFER_TTL_MS;
+  if (room.recentTransfers.length > 0 && room.recentTransfers[0].timestamp < cutoff) {
+    room.recentTransfers = room.recentTransfers.filter((t) => t.timestamp >= cutoff);
+  }
+}
+
 function buildRoomSnapshot(room: RoomState, assignedSlot: CharacterId | null) {
+  pruneRecentTransfers(room);
   return {
     roomId: room.roomId,
     slots: {
@@ -107,32 +141,36 @@ function buildRoomSnapshot(room: RoomState, assignedSlot: CharacterId | null) {
       noy: room.players.noy,
     },
     dialogueHistory: room.dialogueHistory,
+    dialogueEpoch: room.dialogueEpoch,
+    recentTransfers: room.recentTransfers,
     assignedSlot,
   };
 }
 
-function sendJson(ws: WebSocket, payload: unknown): void {
-  if (ws.readyState === WebSocket.OPEN) {
+function sendJson(ws: WebSocket | null, payload: unknown): void {
+  if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
   }
 }
 
-function broadcastRoom(room: RoomState, payload: unknown, except?: ClientConn): void {
+function broadcastRoomWs(room: RoomState, payload: unknown, except?: ClientConn): void {
   const serialized = JSON.stringify(payload);
-  for (const conn of room.clients) {
+  for (const conn of room.clients.values()) {
     if (conn === except) continue;
-    if (conn.ws.readyState === WebSocket.OPEN) {
+    if (conn.ws && conn.ws.readyState === WebSocket.OPEN) {
       conn.ws.send(serialized);
     }
   }
 }
 
-function broadcastRoomState(room: RoomState): void {
-  for (const conn of room.clients) {
-    sendJson(conn.ws, {
-      type: 'room:state',
-      room: buildRoomSnapshot(room, conn.characterId),
-    });
+function broadcastRoomStateWs(room: RoomState): void {
+  for (const conn of room.clients.values()) {
+    if (conn.ws && conn.ws.readyState === WebSocket.OPEN) {
+      sendJson(conn.ws, {
+        type: 'room:state',
+        room: buildRoomSnapshot(room, conn.characterId),
+      });
+    }
   }
 }
 
@@ -186,20 +224,249 @@ function sanitizePlayerState(
 function releaseSlot(room: RoomState, conn: ClientConn): void {
   const slot = conn.characterId;
   if (!slot) return;
-  if (room.slotOwners[slot] === conn) {
+  if (room.slotOwners[slot]?.id === conn.id) {
     room.slotOwners[slot] = null;
     room.players[slot] = null;
-    broadcastRoom(room, { type: 'player:left', characterId: slot }, conn);
+    broadcastRoomWs(room, { type: 'player:left', characterId: slot }, conn);
   }
   conn.characterId = null;
 }
 
+function removeClient(room: RoomState, conn: ClientConn): void {
+  releaseSlot(room, conn);
+  if (room.clients.get(conn.id) === conn) {
+    room.clients.delete(conn.id);
+  }
+  if (room.clients.size === 0) {
+    rooms.delete(room.roomId);
+  } else {
+    broadcastRoomStateWs(room);
+  }
+}
+
+function registerOrRefreshHttpClient(room: RoomState, clientId: string): ClientConn {
+  const existing = room.clients.get(clientId);
+  if (existing) {
+    existing.alive = true;
+    existing.lastSeenAt = Date.now();
+    // Se antes estava como WS e caiu para HTTP, mantém o slot sem derrubar
+    if (existing.transport !== 'http' && (!existing.ws || existing.ws.readyState !== WebSocket.OPEN)) {
+      existing.transport = 'http';
+      existing.ws = null;
+    }
+    return existing;
+  }
+  const conn: ClientConn = {
+    id: clientId,
+    transport: 'http',
+    ws: null,
+    roomId: room.roomId,
+    characterId: null,
+    alive: true,
+    lastSeenAt: Date.now(),
+  };
+  room.clients.set(clientId, conn);
+  return conn;
+}
+
+function processRoomMessage(
+  room: RoomState,
+  conn: ClientConn,
+  msg: Record<string, unknown>,
+): unknown | null {
+  conn.alive = true;
+  conn.lastSeenAt = Date.now();
+  const type = msg.type;
+
+  if (type === 'slot:claim') {
+    const requested = msg.characterId;
+    if (typeof requested !== 'string' || !VALID_CHARACTERS.has(requested as CharacterId)) {
+      return null;
+    }
+    const characterId = requested as CharacterId;
+    const currentOwner = room.slotOwners[characterId];
+
+    if (currentOwner && currentOwner.id !== conn.id) {
+      return {
+        type: 'slot:rejected',
+        characterId,
+        reason: `${characterId === 'marcos' ? 'Marcos' : 'Noy'} já está sendo controlado por outro jogador.`,
+        room: buildRoomSnapshot(room, conn.characterId),
+      };
+    }
+
+    if (conn.characterId && conn.characterId !== characterId) {
+      releaseSlot(room, conn);
+    }
+
+    conn.characterId = characterId;
+    room.slotOwners[characterId] = conn;
+    const initialRaw =
+      msg.initialState && typeof msg.initialState === 'object'
+        ? (msg.initialState as Record<string, unknown>)
+        : {};
+    room.players[characterId] = sanitizePlayerState(characterId, initialRaw);
+
+    const reply = {
+      type: 'slot:claimed',
+      characterId,
+      room: buildRoomSnapshot(room, conn.characterId),
+    };
+    broadcastRoomWs(room, { type: 'player:state', state: room.players[characterId] }, conn);
+    broadcastRoomStateWs(room);
+    return reply;
+  }
+
+  if (type === 'slot:release') {
+    releaseSlot(room, conn);
+    broadcastRoomStateWs(room);
+    return {
+      type: 'room:state',
+      room: buildRoomSnapshot(room, conn.characterId),
+    };
+  }
+
+  if (type === 'player:state') {
+    if (!conn.characterId) return null;
+    if (!msg.state || typeof msg.state !== 'object') return null;
+    const sanitized = sanitizePlayerState(
+      conn.characterId,
+      msg.state as Record<string, unknown>,
+    );
+    room.players[conn.characterId] = sanitized;
+    broadcastRoomWs(room, { type: 'player:state', state: sanitized }, conn);
+    return null;
+  }
+
+  if (type === 'dialogue:send') {
+    const rawChar = msg.characterId;
+    const requestedChar =
+      typeof rawChar === 'string' && VALID_CHARACTERS.has(rawChar as CharacterId)
+        ? (rawChar as CharacterId)
+        : conn.characterId;
+    if (!requestedChar) return null;
+    // Bloqueio estrito: no multiplayer cada jogador fala apenas pelo próprio personagem
+    const characterId: CharacterId = conn.characterId ?? requestedChar;
+
+    const rawId = typeof msg.id === 'string' ? msg.id.trim().slice(0, 80) : '';
+    const id = rawId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (room.seenDialogueIds.has(id)) return null;
+
+    const rawText = typeof msg.text === 'string' ? msg.text.replace(/\s+/g, ' ').trim() : '';
+    if (!rawText) return null;
+    const text = rawText.slice(0, MAX_DIALOGUE_LENGTH);
+
+    const message: DialogueMessage = {
+      id,
+      characterId,
+      text,
+      timestamp: Date.now(),
+    };
+    room.seenDialogueIds.add(id);
+    room.dialogueHistory.push(message);
+    if (room.dialogueHistory.length > MAX_DIALOGUE_HISTORY) {
+      room.dialogueHistory.shift();
+    }
+    const payload = { type: 'dialogue:message', message };
+    broadcastRoomWs(room, payload);
+    return payload;
+  }
+
+  if (type === 'dialogue:clear') {
+    room.dialogueHistory = [];
+    room.seenDialogueIds.clear();
+    room.dialogueEpoch += 1;
+    const payload = { type: 'dialogue:cleared' };
+    broadcastRoomWs(room, payload);
+    return payload;
+  }
+
+  if (type === 'flower:transfer') {
+    const fromCharacterId = conn.characterId;
+    if (!fromCharacterId) {
+      return {
+        type: 'flower:transfer_rejected',
+        id: typeof msg.id === 'string' ? msg.id : '',
+        reason: 'Você precisa entrar na sala para transferir flores.',
+      };
+    }
+    const rawId = typeof msg.id === 'string' ? msg.id.trim().slice(0, 80) : '';
+    const id = rawId || `flw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    if (room.seenTransferIds.has(id)) return null;
+
+    const rawTarget = msg.toCharacterId;
+    const targetId: CharacterId =
+      typeof rawTarget === 'string' && VALID_CHARACTERS.has(rawTarget as CharacterId)
+        ? (rawTarget as CharacterId)
+        : fromCharacterId === 'marcos'
+          ? 'noy'
+          : 'marcos';
+    const rawFlower = msg.flowerType;
+    if (rawFlower !== 'pinkFlower' && rawFlower !== 'whiteFlower') {
+      return {
+        type: 'flower:transfer_rejected',
+        id,
+        reason: 'Tipo de buquê inválido.',
+      };
+    }
+    if (targetId === fromCharacterId || !room.slotOwners[targetId]) {
+      return {
+        type: 'flower:transfer_rejected',
+        id,
+        reason: `${targetId === 'marcos' ? 'Marcos' : 'Noy'} não está online na sala.`,
+      };
+    }
+
+    if (room.seenTransferIds.size > 500) {
+      room.seenTransferIds.clear();
+    }
+    room.seenTransferIds.add(id);
+
+    const senderState = room.players[fromCharacterId];
+    if (senderState && senderState.heldBouquet === rawFlower) {
+      senderState.heldBouquet = null;
+      senderState.updatedAt = Date.now();
+    }
+
+    const transfer: FlowerTransferEvent = {
+      id,
+      fromCharacterId,
+      toCharacterId: targetId,
+      flowerType: rawFlower,
+      timestamp: Date.now(),
+    };
+    pruneRecentTransfers(room);
+    room.recentTransfers.push(transfer);
+    if (room.recentTransfers.length > 30) {
+      room.recentTransfers.shift();
+    }
+
+    const payload = { type: 'flower:transferred', transfer };
+    broadcastRoomWs(room, payload);
+    return payload;
+  }
+
+  return null;
+}
+
+function setNoStore(res: express.Response): void {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
+}
+
 async function startServer(): Promise<void> {
   const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '32kb' }));
+  // Suporte a sendBeacon text/plain JSON ao fechar aba
+  app.use(express.text({ type: 'text/plain', limit: '4kb' }));
+
   const server = http.createServer(app);
 
-  // Health/room status endpoint (safe read-only metadata)
+  // Health/room status endpoint (read-only metadata)
   app.get('/api/room-status', (req, res) => {
+    setNoStore(res);
     const roomId = sanitizeRoomId(typeof req.query.room === 'string' ? req.query.room : 'vila');
     const room = rooms.get(roomId);
     res.json({
@@ -212,14 +479,117 @@ async function startServer(): Promise<void> {
     });
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // HTTP realtime sync (compartilha exatamente as mesmas salas do WebSocket!)
+  app.post('/api/mp/sync', (req, res) => {
+    setNoStore(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const roomId = sanitizeRoomId(typeof body.roomId === 'string' ? body.roomId : 'vila');
+    const clientId = sanitizeClientId(body.clientId);
+    const room = getOrCreateRoom(roomId);
+    const conn = registerOrRefreshHttpClient(room, clientId);
+
+    if (conn.characterId && body.state && typeof body.state === 'object') {
+      const sanitized = sanitizePlayerState(
+        conn.characterId,
+        body.state as Record<string, unknown>,
+      );
+      room.players[conn.characterId] = sanitized;
+      broadcastRoomWs(room, { type: 'player:state', state: sanitized }, conn);
+    }
+
+    res.json({
+      ok: true,
+      clientId,
+      room: buildRoomSnapshot(room, conn.characterId),
+    });
+  });
+
+  // Ações imediatas via HTTP (entrar no slot, chat, limpar chat, transferir flor)
+  app.post('/api/mp/action', (req, res) => {
+    setNoStore(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const roomId = sanitizeRoomId(typeof body.roomId === 'string' ? body.roomId : 'vila');
+    const clientId = sanitizeClientId(body.clientId);
+    const action =
+      body.action && typeof body.action === 'object'
+        ? (body.action as Record<string, unknown>)
+        : null;
+    if (!action) {
+      res.status(400).json({ ok: false, error: 'Ação inválida.' });
+      return;
+    }
+
+    const room = getOrCreateRoom(roomId);
+    const conn = registerOrRefreshHttpClient(room, clientId);
+    const reply = processRoomMessage(room, conn, action);
+
+    res.json({
+      ok: true,
+      reply,
+      room: buildRoomSnapshot(room, conn.characterId),
+    });
+  });
+
+  // Saída limpa via HTTP / navigator.sendBeacon
+  app.post('/api/mp/leave', (req, res) => {
+    setNoStore(res);
+    let body: Record<string, unknown> = {};
+    if (typeof req.body === 'string') {
+      try {
+        body = JSON.parse(req.body) as Record<string, unknown>;
+      } catch {
+        body = {};
+      }
+    } else if (req.body && typeof req.body === 'object') {
+      body = req.body as Record<string, unknown>;
+    }
+    const roomId = sanitizeRoomId(typeof body.roomId === 'string' ? body.roomId : 'vila');
+    const clientId = typeof body.clientId === 'string' ? sanitizeClientId(body.clientId) : '';
+    const room = rooms.get(roomId);
+    if (room && clientId) {
+      const conn = room.clients.get(clientId);
+      if (conn) {
+        removeClient(room, conn);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    perMessageDeflate: false,
+  });
 
   wss.on('connection', (ws, req) => {
     const reqUrl = new URL(req.url ?? '/ws', `http://${req.headers.host ?? 'localhost'}`);
     const roomId = sanitizeRoomId(reqUrl.searchParams.get('room'));
+    const clientId = sanitizeClientId(reqUrl.searchParams.get('clientId'));
     const room = getOrCreateRoom(roomId);
-    const conn: ClientConn = { ws, roomId, characterId: null, alive: true };
-    room.clients.add(conn);
+
+    const existing = room.clients.get(clientId);
+    let conn: ClientConn;
+    if (existing) {
+      if (existing.ws && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN) {
+        existing.ws.close();
+      }
+      existing.transport = 'ws';
+      existing.ws = ws;
+      existing.alive = true;
+      existing.lastSeenAt = Date.now();
+      conn = existing;
+    } else {
+      conn = {
+        id: clientId,
+        transport: 'ws',
+        ws,
+        roomId,
+        characterId: null,
+        alive: true,
+        lastSeenAt: Date.now(),
+      };
+      room.clients.set(clientId, conn);
+    }
 
     // Envia estado inicial imediato ao conectar
     sendJson(ws, {
@@ -229,6 +599,7 @@ async function startServer(): Promise<void> {
 
     ws.on('pong', () => {
       conn.alive = true;
+      conn.lastSeenAt = Date.now();
     });
 
     ws.on('message', (data) => {
@@ -243,206 +614,62 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const type = msg.type;
-
-      if (type === 'slot:claim') {
-        const requested = msg.characterId;
-        if (typeof requested !== 'string' || !VALID_CHARACTERS.has(requested as CharacterId)) {
-          return;
-        }
-        const characterId = requested as CharacterId;
-        const currentOwner = room.slotOwners[characterId];
-
-        if (currentOwner && currentOwner !== conn) {
-          sendJson(ws, {
-            type: 'slot:rejected',
-            characterId,
-            reason: `${characterId === 'marcos' ? 'Marcos' : 'Noy'} já está sendo controlado por outro jogador.`,
-            room: buildRoomSnapshot(room, conn.characterId),
-          });
-          return;
-        }
-
-        // Libera slot anterior se o mesmo socket trocar antes de iniciar
-        if (conn.characterId && conn.characterId !== characterId) {
-          releaseSlot(room, conn);
-        }
-
-        conn.characterId = characterId;
-        room.slotOwners[characterId] = conn;
-        const initialRaw =
-          msg.initialState && typeof msg.initialState === 'object'
-            ? (msg.initialState as Record<string, unknown>)
-            : {};
-        room.players[characterId] = sanitizePlayerState(characterId, initialRaw);
-
-        sendJson(ws, {
-          type: 'slot:claimed',
-          characterId,
-          room: buildRoomSnapshot(room, conn.characterId),
-        });
-        broadcastRoom(room, { type: 'player:state', state: room.players[characterId] }, conn);
-        broadcastRoomState(room);
-        return;
-      }
-
-      if (type === 'slot:release') {
-        releaseSlot(room, conn);
-        broadcastRoomState(room);
-        return;
-      }
-
-      if (type === 'player:state') {
-        if (!conn.characterId) return;
-        if (!msg.state || typeof msg.state !== 'object') return;
-        const sanitized = sanitizePlayerState(
-          conn.characterId,
-          msg.state as Record<string, unknown>,
-        );
-        room.players[conn.characterId] = sanitized;
-        broadcastRoom(room, { type: 'player:state', state: sanitized }, conn);
-        return;
-      }
-
-      if (type === 'dialogue:send') {
-        const rawChar = msg.characterId;
-        if (typeof rawChar !== 'string' || !VALID_CHARACTERS.has(rawChar as CharacterId)) {
-          return;
-        }
-        const characterId = rawChar as CharacterId;
-        const rawId = typeof msg.id === 'string' ? msg.id.trim().slice(0, 80) : '';
-        const id = rawId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-        // Idempotência: ignora duplicatas
-        if (room.seenDialogueIds.has(id)) return;
-
-        const rawText = typeof msg.text === 'string' ? msg.text.replace(/\s+/g, ' ').trim() : '';
-        if (!rawText) return;
-        const text = rawText.slice(0, MAX_DIALOGUE_LENGTH);
-
-        const message: DialogueMessage = {
-          id,
-          characterId,
-          text,
-          timestamp: Date.now(),
-        };
-        room.seenDialogueIds.add(id);
-        room.dialogueHistory.push(message);
-        if (room.dialogueHistory.length > MAX_DIALOGUE_HISTORY) {
-          room.dialogueHistory.shift();
-        }
-        broadcastRoom(room, { type: 'dialogue:message', message });
-        return;
-      }
-
-      if (type === 'dialogue:clear') {
-        room.dialogueHistory = [];
-        room.seenDialogueIds.clear();
-        broadcastRoom(room, { type: 'dialogue:cleared' });
-        return;
-      }
-
-      if (type === 'flower:transfer') {
-        const fromCharacterId = conn.characterId;
-        if (!fromCharacterId) {
-          sendJson(ws, {
-            type: 'flower:transfer_rejected',
-            id: typeof msg.id === 'string' ? msg.id : '',
-            reason: 'Você precisa entrar na sala para transferir flores.',
-          });
-          return;
-        }
-        const rawId = typeof msg.id === 'string' ? msg.id.trim().slice(0, 80) : '';
-        const id = rawId || `flw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-        // Idempotência: ignora transferência duplicada
-        if (room.seenTransferIds.has(id)) return;
-
-        const rawTarget = msg.toCharacterId;
-        const targetId: CharacterId =
-          typeof rawTarget === 'string' && VALID_CHARACTERS.has(rawTarget as CharacterId)
-            ? (rawTarget as CharacterId)
-            : fromCharacterId === 'marcos'
-              ? 'noy'
-              : 'marcos';
-        const rawFlower = msg.flowerType;
-        if (rawFlower !== 'pinkFlower' && rawFlower !== 'whiteFlower') {
-          sendJson(ws, {
-            type: 'flower:transfer_rejected',
-            id,
-            reason: 'Tipo de buquê inválido.',
-          });
-          return;
-        }
-        if (targetId === fromCharacterId || !room.slotOwners[targetId]) {
-          sendJson(ws, {
-            type: 'flower:transfer_rejected',
-            id,
-            reason: `${targetId === 'marcos' ? 'Marcos' : 'Noy'} não está online na sala.`,
-          });
-          return;
-        }
-
-        if (room.seenTransferIds.size > 500) {
-          room.seenTransferIds.clear();
-        }
-        room.seenTransferIds.add(id);
-
-        const senderState = room.players[fromCharacterId];
-        if (senderState && senderState.heldBouquet === rawFlower) {
-          senderState.heldBouquet = null;
-          senderState.updatedAt = Date.now();
-        }
-
-        broadcastRoom(room, {
-          type: 'flower:transferred',
-          transfer: {
-            id,
-            fromCharacterId,
-            toCharacterId: targetId,
-            flowerType: rawFlower,
-            timestamp: Date.now(),
-          },
-        });
+      const reply = processRoomMessage(room, conn, msg);
+      if (reply) {
+        sendJson(ws, reply);
       }
     });
 
     ws.on('close', () => {
-      releaseSlot(room, conn);
-      room.clients.delete(conn);
-      if (room.clients.size === 0) {
-        rooms.delete(roomId);
-      } else {
-        broadcastRoomState(room);
+      // Só remove se este socket ainda for o ativo desse clientId
+      if (room.clients.get(conn.id)?.ws === ws) {
+        removeClient(room, conn);
       }
     });
 
     ws.on('error', () => {
-      releaseSlot(room, conn);
-      room.clients.delete(conn);
+      if (room.clients.get(conn.id)?.ws === ws) {
+        removeClient(room, conn);
+      }
     });
   });
 
-  // Keepalive para liberar automaticamente slots de conexões caídas
+  // Heartbeat rápido para liberar slots tanto de WebSocket quanto de HTTP caídos
   const heartbeat = setInterval(() => {
+    const now = Date.now();
     for (const room of rooms.values()) {
-      for (const conn of room.clients) {
-        if (!conn.alive) {
+      let changed = false;
+      for (const conn of [...room.clients.values()]) {
+        if (conn.transport === 'http') {
+          if (now - conn.lastSeenAt > HTTP_CLIENT_TIMEOUT_MS) {
+            releaseSlot(room, conn);
+            room.clients.delete(conn.id);
+            changed = true;
+          }
+          continue;
+        }
+
+        // WebSocket
+        if (!conn.alive && now - conn.lastSeenAt > WS_CLIENT_TIMEOUT_MS) {
           releaseSlot(room, conn);
-          room.clients.delete(conn);
-          conn.ws.terminate();
+          room.clients.delete(conn.id);
+          conn.ws?.terminate();
+          changed = true;
           continue;
         }
         conn.alive = false;
-        if (conn.ws.readyState === WebSocket.OPEN) {
+        if (conn.ws && conn.ws.readyState === WebSocket.OPEN) {
           conn.ws.ping();
         }
       }
+
       if (room.clients.size === 0) {
         rooms.delete(room.roomId);
+      } else if (changed) {
+        broadcastRoomStateWs(room);
       }
     }
-  }, 25000);
+  }, 8000);
 
   wss.on('close', () => clearInterval(heartbeat));
 
@@ -464,7 +691,7 @@ async function startServer(): Promise<void> {
   }
 
   server.listen(PORT, HOST, () => {
-    console.log(`[server] Running on http://${HOST}:${PORT} (WebSocket /ws ready)`);
+    console.log(`[server] Running on http://${HOST}:${PORT} (WebSocket /ws + HTTP /api/mp ready)`);
   });
 }
 

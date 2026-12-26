@@ -38,6 +38,8 @@ export interface RoomSnapshot {
   players: Record<CharacterId, RemotePlayerState | null>;
   dialogueHistory: DialogueMessage[];
   assignedSlot: CharacterId | null;
+  dialogueEpoch?: number;
+  recentTransfers?: FlowerTransferEvent[];
 }
 
 export interface FlowerTransferEvent {
