@@ -160,6 +160,8 @@ export default function App() {
   const seenTransferIdsRef = useRef<Set<string>>(new Set());
   const copyTimerRef = useRef<number | null>(null);
   const joinTimerRef = useRef<number | null>(null);
+  const assignedSlotRef = useRef<CharacterId | null>(null);
+  const isJoiningSlotRef = useRef<boolean>(false);
 
   const remoteConnectedRef = useRef<boolean>(remoteConnected);
   remoteConnectedRef.current = remoteConnected;
@@ -251,6 +253,10 @@ export default function App() {
   const syncRoomSnapshot = useCallback((room: RoomSnapshot) => {
     setOccupiedSlots(room.slots);
 
+    if (room.assignedSlot) {
+      assignedSlotRef.current = room.assignedSlot;
+    }
+
     // Sincroniza histórico existente na sala sem disparar balões antigos
     if (Array.isArray(room.dialogueHistory)) {
       const fresh = room.dialogueHistory.filter((m) => !seenDialogueIdsRef.current.has(m.id));
@@ -266,6 +272,10 @@ export default function App() {
     }
 
     if (modeRef.current === 'TITLE_MENU') {
+      // NUNCA troca o personagem que o próprio jogador escolheu ou está entrando para controlar!
+      if (room.assignedSlot || isJoiningSlotRef.current) {
+        return;
+      }
       const current = characterIdRef.current;
       const other: CharacterId = current === 'marcos' ? 'noy' : 'marcos';
       if (room.slots[current] && !room.slots[other]) {
@@ -276,20 +286,24 @@ export default function App() {
       return;
     }
 
-    const other: CharacterId = characterIdRef.current === 'marcos' ? 'noy' : 'marcos';
+    const myId = assignedSlotRef.current ?? characterIdRef.current;
+    const other: CharacterId = myId === 'marcos' ? 'noy' : 'marcos';
     const otherState = room.players[other];
-    if (otherState) {
+    if (otherState && otherState.characterId === other && room.slots[other]) {
       engineRef.current?.setRemotePlayer(otherState);
       setRemoteConnected(true);
     } else if (!room.slots[other]) {
       engineRef.current?.setRemotePlayer(null);
       setRemoteConnected(false);
+      setNearRemotePlayer(false);
     }
   }, []);
 
-  // Ciclo de vida do cliente WebSocket quando em modo Multiplayer
+  // Ciclo de vida do cliente Multiplayer
   useEffect(() => {
     if (playMode !== 'multiplayer') {
+      assignedSlotRef.current = null;
+      isJoiningSlotRef.current = false;
       mpClientRef.current?.disconnect();
       mpClientRef.current = null;
       engineRef.current?.setRemotePlayer(null);
@@ -325,6 +339,7 @@ export default function App() {
             window.clearTimeout(joinTimerRef.current);
             joinTimerRef.current = null;
           }
+          isJoiningSlotRef.current = false;
           setIsJoiningSlot(false);
           setSlotError(msg);
         },
@@ -334,13 +349,16 @@ export default function App() {
             window.clearTimeout(joinTimerRef.current);
             joinTimerRef.current = null;
           }
+          isJoiningSlotRef.current = false;
+          assignedSlotRef.current = claimedId;
           setIsJoiningSlot(false);
           setSlotError(null);
           characterIdRef.current = claimedId;
           setCharacterId(claimedId);
-          engineRef.current?.setCharacter(claimedId);
-          syncRoomSnapshot(room);
+          engineRef.current?.setCharacter(claimedId, true);
+          engineRef.current?.setRemotePlayer(null);
           applyMode('PLAYING');
+          syncRoomSnapshot(room);
           const snapshot = engineRef.current?.getLocalStateSnapshot();
           if (snapshot) {
             client.sendPlayerState(snapshot);
@@ -351,17 +369,20 @@ export default function App() {
             window.clearTimeout(joinTimerRef.current);
             joinTimerRef.current = null;
           }
+          isJoiningSlotRef.current = false;
           setIsJoiningSlot(false);
           setSlotError(reason);
           syncRoomSnapshot(room);
         },
         onRemotePlayerState: (state: RemotePlayerState) => {
-          if (state.characterId === characterIdRef.current) return;
+          const myId = assignedSlotRef.current ?? characterIdRef.current;
+          if (state.characterId === myId) return;
           engineRef.current?.setRemotePlayer(state);
           setRemoteConnected(true);
         },
         onRemotePlayerLeft: (leftId) => {
-          if (leftId === characterIdRef.current) return;
+          const myId = assignedSlotRef.current ?? characterIdRef.current;
+          if (leftId === myId) return;
           engineRef.current?.setRemotePlayer(null);
           setRemoteConnected(false);
           setNearRemotePlayer(false);
@@ -579,6 +600,7 @@ export default function App() {
               window.clearTimeout(joinTimerRef.current);
               joinTimerRef.current = null;
             }
+            isJoiningSlotRef.current = false;
             setIsJoiningSlot(false);
             setSlotError(msg);
           },
@@ -588,13 +610,16 @@ export default function App() {
               window.clearTimeout(joinTimerRef.current);
               joinTimerRef.current = null;
             }
+            isJoiningSlotRef.current = false;
+            assignedSlotRef.current = claimedId;
             setIsJoiningSlot(false);
             setSlotError(null);
             characterIdRef.current = claimedId;
             setCharacterId(claimedId);
-            engineRef.current?.setCharacter(claimedId);
-            syncRoomSnapshot(room);
+            engineRef.current?.setCharacter(claimedId, true);
+            engineRef.current?.setRemotePlayer(null);
             applyMode('PLAYING');
+            syncRoomSnapshot(room);
             const snap = engineRef.current?.getLocalStateSnapshot();
             if (snap) instantClient.sendPlayerState(snap);
           },
@@ -603,17 +628,20 @@ export default function App() {
               window.clearTimeout(joinTimerRef.current);
               joinTimerRef.current = null;
             }
+            isJoiningSlotRef.current = false;
             setIsJoiningSlot(false);
             setSlotError(reason);
             syncRoomSnapshot(room);
           },
           onRemotePlayerState: (state: RemotePlayerState) => {
-            if (state.characterId === characterIdRef.current) return;
+            const myId = assignedSlotRef.current ?? characterIdRef.current;
+            if (state.characterId === myId) return;
             engineRef.current?.setRemotePlayer(state);
             setRemoteConnected(true);
           },
           onRemotePlayerLeft: (leftId) => {
-            if (leftId === characterIdRef.current) return;
+            const myId = assignedSlotRef.current ?? characterIdRef.current;
+            if (leftId === myId) return;
             engineRef.current?.setRemotePlayer(null);
             setRemoteConnected(false);
             setNearRemotePlayer(false);
@@ -623,7 +651,7 @@ export default function App() {
           onFlowerTransferred: (transfer) => {
             if (seenTransferIdsRef.current.has(transfer.id)) return;
             seenTransferIdsRef.current.add(transfer.id);
-            const myId = characterIdRef.current;
+            const myId = assignedSlotRef.current ?? characterIdRef.current;
             if (transfer.fromCharacterId === myId) {
               const recipientName = CHARACTER_MAP[transfer.toCharacterId].name;
               engineRef.current?.consumeTransferredBouquet(transfer.flowerType, recipientName);
@@ -644,12 +672,14 @@ export default function App() {
         client = instantClient;
       }
       setSlotError(null);
+      isJoiningSlotRef.current = true;
       setIsJoiningSlot(true);
       if (joinTimerRef.current !== null) {
         window.clearTimeout(joinTimerRef.current);
       }
       joinTimerRef.current = window.setTimeout(() => {
         joinTimerRef.current = null;
+        isJoiningSlotRef.current = false;
         setIsJoiningSlot(false);
         setSlotError('Demorou para conectar à sala. Confira a internet e tente novamente.');
       }, 8000);
@@ -766,10 +796,13 @@ export default function App() {
   }, []);
 
   const handleReturnTitle = useCallback(() => {
+    assignedSlotRef.current = null;
+    isJoiningSlotRef.current = false;
     if (playModeRef.current === 'multiplayer') {
       mpClientRef.current?.releaseSlot();
       engineRef.current?.setRemotePlayer(null);
       setRemoteConnected(false);
+      setNearRemotePlayer(false);
     }
     dialogueOpenRef.current = false;
     setDialogueOpen(false);
@@ -820,7 +853,11 @@ export default function App() {
         setRadioOpen((prev) => !prev);
       },
       onLocalStateSync: (state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'>) => {
-        if (playModeRef.current === 'multiplayer') {
+        if (
+          modeRef.current === 'PLAYING' &&
+          playModeRef.current === 'multiplayer' &&
+          assignedSlotRef.current !== null
+        ) {
           mpClientRef.current?.sendPlayerState(state);
         }
       },

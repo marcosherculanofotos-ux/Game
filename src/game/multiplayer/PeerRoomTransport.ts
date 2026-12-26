@@ -537,7 +537,7 @@ export class PeerRoomTransport {
         { type: 'player:state', state: this.hostPlayers[characterId]! },
         senderKey,
       );
-      this.broadcastHostRoomState();
+      this.broadcastHostRoomState(senderKey);
       return;
     }
 
@@ -649,8 +649,9 @@ export class PeerRoomTransport {
     }
   }
 
-  private broadcastHostRoomState(): void {
+  private broadcastHostRoomState(exceptKey?: string): void {
     for (const key of this.hostPeers.keys()) {
+      if (key === exceptKey) continue;
       this.sendToPeer(key, {
         type: 'room:state',
         room: this.buildHostSnapshot(key),

@@ -326,6 +326,10 @@ export class GameEngine {
   }
 
   public setRemotePlayer(remote: RemotePlayerState | null): void {
+    // Garante que o jogador local nunca seja desenhado como clone remoto de si mesmo
+    if (remote && remote.characterId === this.activeCharacterId) {
+      return;
+    }
     this.remotePlayer = remote;
     if (!remote && this.lastNearRemote) {
       this.lastNearRemote = false;
@@ -885,9 +889,16 @@ export class GameEngine {
     this.sound.unlock();
   }
 
-  public setCharacter(characterId: CharacterId): void {
-    // Só permite escolher Marcos ou Noy na tela inicial (sem troca rápida no meio da partida)
-    if (this.mode !== 'TITLE_MENU') return;
+  public setCharacter(characterId: CharacterId, force = false): void {
+    // Só permite escolher Marcos ou Noy na tela inicial (exceto confirmação autoritativa da sala)
+    if (!force && this.mode !== 'TITLE_MENU') return;
+    if (this.remotePlayer && this.remotePlayer.characterId === characterId) {
+      this.remotePlayer = null;
+      if (this.lastNearRemote) {
+        this.lastNearRemote = false;
+        this.callbacks.onNearRemotePlayerChange?.(false);
+      }
+    }
     const next = CHARACTER_MAP[characterId];
     if (!next || this.activeCharacterId === characterId) return;
     this.activeCharacterId = characterId;
