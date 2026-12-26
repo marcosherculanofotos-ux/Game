@@ -10,18 +10,19 @@ import type {
   RoomSnapshot,
   ServerToClientMessage,
 } from './types';
-import { sanitizeRoomId, type MultiplayerCallbacks } from './MultiplayerClient';
+import { getOrCreateClientId, sanitizeRoomId, type MultiplayerCallbacks } from './MultiplayerClient';
 
 const PEER_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun3.l.google.com:19302' },
-  { urls: 'stun:stun4.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 const MAX_DIALOGUE_HISTORY = 200;
 const MAX_DIALOGUE_LENGTH = 240;
+const ROOM_ID_SLOTS = ['', '-2'] as const;
+const DISCONNECT_GRACE_MS = 4500;
 const VALID_CHARACTERS = new Set<CharacterId>(['marcos', 'noy']);
 
 type LocalStatePayload = Omit<RemotePlayerState, 'characterId' | 'updatedAt'>;
@@ -33,24 +34,32 @@ type WireEnvelope =
 
 interface HostPeerSlot {
   key: string;
+  clientId: string;
   conn: DataConnection | null; // null = o próprio Host local
   characterId: CharacterId | null;
   createdAt: number;
   lastSeenAt: number;
+  leaveTimer: number | null;
 }
 
-function buildHostPeerId(roomId: string): string {
-  // Prefixo fixo e curto para não colidir com outros apps no servidor público PeerJS
-  return `nmv-room-${sanitizeRoomId(roomId)}`;
+function buildHostPeerId(roomId: string, slotSuffix: string): string {
+  return `nmv-room-${sanitizeRoomId(roomId)}${slotSuffix}`;
 }
 
 /**
- * Transporte multiplayer P2P real via WebRTC (PeerJS).
+ * Transporte multiplayer P2P via WebRTC (PeerJS).
  * Funciona em hospedagens estáticas como Vercel (https://noymarcos.vercel.app/)
- * sem precisar de servidor backend, WebSocket customizado ou Firebase.
+ * sem precisar de servidor backend nem Firebase.
+ *
+ * Correções anti-flicker, anti-loop e entrega garantida:
+ * - Identidade estável por aba (`clientId`) para reconexões não derrubarem o slot nem piscarem.
+ * - Tolerância de 4,5s antes de remover o outro jogador em oscilações rápidas.
+ * - Timeout de abertura tanto no Host quanto no Guest + fallback automático para sala `-2` se o ID anterior ficou preso no servidor PeerJS.
+ * - Fila de saída com confirmação (`dialogue:message` ecoado) + digest periódico para chat e rádio nunca se perderem.
  */
 export class PeerRoomTransport {
   private roomId = 'vila';
+  private clientId = getOrCreateClientId();
   private callbacks: MultiplayerCallbacks;
   private peer: Peer | null = null;
   private guestConn: DataConnection | null = null;
@@ -58,16 +67,23 @@ export class PeerRoomTransport {
   private connected = false;
   private destroyed = false;
   private sessionSeq = 0;
+  private roomSlotIndex = 0;
+  private guestOpenFailures = 0;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private connectTimeoutTimer: number | null = null;
+  private guestLeaveTimer: number | null = null;
   private claimedCharacter: CharacterId | null = null;
   private pendingClaim: { characterId: CharacterId; initialState?: LocalStatePayload } | null = null;
   private pendingLocalState: LocalStatePayload | null = null;
   private pendingOutgoing: ClientToServerMessage[] = [];
   private lastSendAt = 0;
   private lastStateSignature = '';
-  private pageHideBound = () => {
+  private lastSeenDialogueCount = 0;
+  private lastSeenDialogueId: string | null = null;
+  private lastSeenDialogueEpoch = 0;
+  private lastSeenRadioAt = 0;
+  private pageUnloadBound = () => {
     this.teardownPeer();
   };
 
@@ -76,6 +92,7 @@ export class PeerRoomTransport {
   private hostSlotOwners: Record<CharacterId, string | null> = { marcos: null, noy: null };
   private hostPlayers: Record<CharacterId, RemotePlayerState | null> = { marcos: null, noy: null };
   private hostDialogue: DialogueMessage[] = [];
+  private hostDialogueEpoch = 0;
   private hostSeenDialogue = new Set<string>();
   private hostSeenTransfers = new Set<string>();
   private hostRadioState: RadioSyncState | null = null;
@@ -90,14 +107,19 @@ export class PeerRoomTransport {
 
   public connect(roomId: string): void {
     this.roomId = sanitizeRoomId(roomId);
+    this.clientId = getOrCreateClientId();
     this.destroyed = false;
     this.sessionSeq += 1;
+    this.roomSlotIndex = 0;
+    this.guestOpenFailures = 0;
     this.clearTimers();
     this.teardownPeer();
     this.resetHostState();
     if (typeof window !== 'undefined') {
-      window.removeEventListener('pagehide', this.pageHideBound);
-      window.addEventListener('pagehide', this.pageHideBound);
+      window.removeEventListener('pagehide', this.pageUnloadBound);
+      window.removeEventListener('beforeunload', this.pageUnloadBound);
+      window.addEventListener('pagehide', this.pageUnloadBound);
+      window.addEventListener('beforeunload', this.pageUnloadBound);
     }
     this.callbacks.onStatusChange?.('connecting');
     this.attemptHost(this.sessionSeq);
@@ -111,8 +133,13 @@ export class PeerRoomTransport {
     this.pendingClaim = null;
     this.pendingLocalState = null;
     this.pendingOutgoing = [];
+    this.lastSeenDialogueCount = 0;
+    this.lastSeenDialogueId = null;
+    this.lastSeenDialogueEpoch = 0;
+    this.lastSeenRadioAt = 0;
     if (typeof window !== 'undefined') {
-      window.removeEventListener('pagehide', this.pageHideBound);
+      window.removeEventListener('pagehide', this.pageUnloadBound);
+      window.removeEventListener('beforeunload', this.pageUnloadBound);
     }
     this.clearTimers();
     this.teardownPeer();
@@ -125,39 +152,40 @@ export class PeerRoomTransport {
       if (msg.initialState) {
         this.pendingLocalState = msg.initialState;
       }
+      const enriched: ClientToServerMessage = { ...msg, clientId: this.clientId };
       if (!this.connected) {
         this.pendingClaim = { characterId: msg.characterId, initialState: msg.initialState };
         return;
       }
       this.pendingClaim = null;
-    } else if (msg.type === 'slot:release') {
+      this.dispatchAction(enriched);
+      return;
+    }
+
+    if (msg.type === 'slot:release') {
       this.claimedCharacter = null;
       this.pendingClaim = null;
       this.pendingLocalState = null;
       this.lastStateSignature = '';
     }
 
+    this.dispatchAction(msg);
+  }
+
+  private dispatchAction(msg: ClientToServerMessage): void {
     if (this.isHost) {
       this.handleHostMessage('__host__', msg);
       return;
     }
 
-    if (this.guestConn && this.guestConn.open) {
-      try {
-        this.guestConn.send(msg);
-        return;
-      } catch {
-        // Reenfileira abaixo se o canal caiu exatamente neste instante
-      }
-    }
-
-    // Fila de reenvio para falas, rádio e transferências não se perderem em reconexões curtas
-    if (
+    const isReliableAction =
       msg.type === 'dialogue:send' ||
       msg.type === 'dialogue:clear' ||
       msg.type === 'flower:transfer' ||
-      msg.type === 'radio:sync'
-    ) {
+      msg.type === 'radio:sync';
+
+    // Mantém na fila até receber ACK (ou deduplica se for radio/clear)
+    if (isReliableAction) {
       if (msg.type === 'radio:sync') {
         this.pendingOutgoing = this.pendingOutgoing.filter((q) => q.type !== 'radio:sync');
       } else if (msg.type === 'dialogue:clear') {
@@ -165,9 +193,25 @@ export class PeerRoomTransport {
           (q) => q.type !== 'dialogue:send' && q.type !== 'dialogue:clear',
         );
       }
-      this.pendingOutgoing.push(msg);
-      if (this.pendingOutgoing.length > 30) {
-        this.pendingOutgoing.shift();
+      if (
+        msg.type !== 'dialogue:send' ||
+        !this.pendingOutgoing.some((q) => q.type === 'dialogue:send' && q.id === msg.id)
+      ) {
+        this.pendingOutgoing.push(msg);
+        if (this.pendingOutgoing.length > 40) {
+          this.pendingOutgoing.shift();
+        }
+      }
+    }
+
+    if (this.guestConn && this.guestConn.open) {
+      try {
+        this.guestConn.send(msg);
+        if (msg.type === 'radio:sync' || msg.type === 'flower:transfer') {
+          this.pendingOutgoing = this.pendingOutgoing.filter((q) => q !== msg);
+        }
+      } catch {
+        // Permanece na fila para reenvio automático ao reconectar
       }
     }
   }
@@ -199,37 +243,51 @@ export class PeerRoomTransport {
       try {
         this.guestConn.send(msg);
       } catch {
-        // Sem ação — próximo frame reenvia
+        // Próximo frame reenvia
       }
     }
   }
 
   private resetHostState(): void {
+    for (const slot of this.hostPeers.values()) {
+      if (slot.leaveTimer !== null) {
+        window.clearTimeout(slot.leaveTimer);
+      }
+    }
     this.isHost = false;
     this.hostPeers.clear();
     this.hostSlotOwners = { marcos: null, noy: null };
     this.hostPlayers = { marcos: null, noy: null };
     this.hostDialogue = [];
+    this.hostDialogueEpoch = 0;
     this.hostSeenDialogue.clear();
     this.hostSeenTransfers.clear();
     this.hostRadioState = null;
   }
 
   private createPeer(id?: string): Peer {
-    const config: RTCConfiguration = { iceServers: PEER_ICE_SERVERS };
+    const config: RTCConfiguration = {
+      iceServers: PEER_ICE_SERVERS,
+      iceCandidatePoolSize: 2,
+    };
     if (id) {
       return new Peer(id, { config, debug: 0 });
     }
     return new Peer({ config, debug: 0 });
   }
 
+  private getCurrentHostPeerId(): string {
+    const suffix = ROOM_ID_SLOTS[this.roomSlotIndex] ?? '';
+    return buildHostPeerId(this.roomId, suffix);
+  }
+
   /**
-   * 1º tenta registrar o ID determinístico da sala para virar Host.
-   * Se o ID já estiver em uso ('unavailable-id'), entra automaticamente como Guest.
+   * Tenta registrar o ID determinístico da sala para virar Host.
+   * Se já estiver em uso ('unavailable-id'), entra automaticamente como Guest.
    */
   private attemptHost(seq: number): void {
     if (this.destroyed || seq !== this.sessionSeq) return;
-    const hostId = buildHostPeerId(this.roomId);
+    const hostId = this.getCurrentHostPeerId();
 
     let peer: Peer;
     try {
@@ -245,47 +303,46 @@ export class PeerRoomTransport {
     this.connectTimeoutTimer = window.setTimeout(() => {
       if (this.destroyed || seq !== this.sessionSeq || this.connected || switchedToGuest) return;
       this.teardownPeer();
-      this.scheduleRetry(seq, 700);
-    }, 6000);
+      this.scheduleRetry(seq, 800);
+    }, 5500);
 
     peer.on('open', () => {
       this.clearConnectTimeout();
       if (this.destroyed || seq !== this.sessionSeq) {
-        try {
-          peer.disconnect();
-        } catch {
-          // Sem ação
-        }
-        peer.destroy();
+        this.safeDestroyPeer(peer);
         return;
       }
+      this.guestOpenFailures = 0;
       this.isHost = true;
       this.connected = true;
       const now = Date.now();
       this.hostPeers.set('__host__', {
         key: '__host__',
+        clientId: this.clientId,
         conn: null,
         characterId: null,
         createdAt: now,
         lastSeenAt: now,
+        leaveTimer: null,
       });
       this.callbacks.onStatusChange?.('connected');
       this.callbacks.onRoomState?.(this.buildHostSnapshot('__host__'));
       this.startHeartbeat(seq);
 
-      // Se o jogador clicou em "Jogar" enquanto ainda abria a sala, entra imediatamente
       if (this.pendingClaim) {
         const claim = this.pendingClaim;
         this.pendingClaim = null;
         this.handleHostMessage('__host__', {
           type: 'slot:claim',
           characterId: claim.characterId,
+          clientId: this.clientId,
           initialState: claim.initialState,
         });
       } else if (this.claimedCharacter) {
         this.handleHostMessage('__host__', {
           type: 'slot:claim',
           characterId: this.claimedCharacter,
+          clientId: this.clientId,
           initialState: this.pendingLocalState ?? undefined,
         });
       }
@@ -326,20 +383,29 @@ export class PeerRoomTransport {
   private attachGuestConnectionToHost(seq: number, conn: DataConnection): void {
     const key = conn.peer || `guest_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const existing = this.hostPeers.get(key);
-    if (existing?.conn && existing.conn !== conn) {
-      try {
-        existing.conn.close();
-      } catch {
-        // Sem ação
+    if (existing) {
+      if (existing.leaveTimer !== null) {
+        window.clearTimeout(existing.leaveTimer);
+        existing.leaveTimer = null;
+      }
+      if (existing.conn && existing.conn !== conn) {
+        try {
+          existing.conn.close();
+        } catch {
+          // Sem ação
+        }
       }
     }
+
     const now = Date.now();
     const slot: HostPeerSlot = {
       key,
+      clientId: existing?.clientId ?? key,
       conn,
       characterId: existing?.characterId ?? null,
       createdAt: now,
       lastSeenAt: now,
+      leaveTimer: null,
     };
     this.hostPeers.set(key, slot);
 
@@ -347,6 +413,10 @@ export class PeerRoomTransport {
       if (this.destroyed || seq !== this.sessionSeq) {
         conn.close();
         return;
+      }
+      if (slot.leaveTimer !== null) {
+        window.clearTimeout(slot.leaveTimer);
+        slot.leaveTimer = null;
       }
       slot.lastSeenAt = Date.now();
       this.sendToPeer(key, {
@@ -359,7 +429,17 @@ export class PeerRoomTransport {
       if (this.destroyed || seq !== this.sessionSeq) return;
       if (!raw || typeof raw !== 'object') return;
       const msg = raw as WireEnvelope;
-      slot.lastSeenAt = Date.now();
+      // Recupera caso um blip tenha temporariamente removido a referência
+      let activeSlot = this.hostPeers.get(key);
+      if (!activeSlot) {
+        activeSlot = slot;
+        this.hostPeers.set(key, slot);
+      }
+      if (activeSlot.leaveTimer !== null) {
+        window.clearTimeout(activeSlot.leaveTimer);
+        activeSlot.leaveTimer = null;
+      }
+      activeSlot.lastSeenAt = Date.now();
       if (msg.type === 'ping') {
         try {
           if (conn.open) conn.send({ type: 'pong' });
@@ -374,10 +454,19 @@ export class PeerRoomTransport {
 
     const handleLeave = () => {
       if (this.destroyed || seq !== this.sessionSeq) return;
-      if (this.hostPeers.get(key)?.conn !== conn) return;
-      this.releaseHostSlot(key);
-      this.hostPeers.delete(key);
-      this.broadcastHostRoomState();
+      const current = this.hostPeers.get(key);
+      if (!current || current.conn !== conn) return;
+      // Tolerância para reconexão curta sem piscar o personagem
+      if (current.leaveTimer !== null) return;
+      current.leaveTimer = window.setTimeout(() => {
+        if (this.destroyed || seq !== this.sessionSeq) return;
+        const stillThere = this.hostPeers.get(key);
+        if (!stillThere || stillThere.conn !== conn) return;
+        stillThere.leaveTimer = null;
+        this.releaseHostSlot(key);
+        this.hostPeers.delete(key);
+        this.broadcastHostRoomState();
+      }, DISCONNECT_GRACE_MS);
     };
 
     conn.on('close', handleLeave);
@@ -386,7 +475,7 @@ export class PeerRoomTransport {
 
   private connectAsGuest(seq: number): void {
     if (this.destroyed || seq !== this.sessionSeq) return;
-    const hostId = buildHostPeerId(this.roomId);
+    const hostId = this.getCurrentHostPeerId();
 
     let peer: Peer;
     try {
@@ -397,29 +486,39 @@ export class PeerRoomTransport {
     }
     this.peer = peer;
 
+    this.clearConnectTimeout();
+    this.connectTimeoutTimer = window.setTimeout(() => {
+      if (this.destroyed || seq !== this.sessionSeq || this.connected) return;
+      this.handleGuestOpenFailure(seq);
+    }, 6500);
+
     peer.on('open', () => {
       if (this.destroyed || seq !== this.sessionSeq) {
-        peer.destroy();
+        this.safeDestroyPeer(peer);
         return;
       }
       const conn = peer.connect(hostId, { reliable: true, serialization: 'json' });
       this.guestConn = conn;
 
-      const openTimeout = window.setTimeout(() => {
+      this.clearConnectTimeout();
+      this.connectTimeoutTimer = window.setTimeout(() => {
         if (this.destroyed || seq !== this.sessionSeq) return;
         if (!conn.open) {
-          // Dá tempo real para ICE/STUN em celular antes de tentar assumir como Host
-          this.teardownPeer();
-          this.attemptHost(seq);
+          this.handleGuestOpenFailure(seq);
         }
-      }, 6000);
+      }, 5500);
 
       conn.on('open', () => {
-        window.clearTimeout(openTimeout);
+        this.clearConnectTimeout();
         if (this.destroyed || seq !== this.sessionSeq) {
           conn.close();
           return;
         }
+        if (this.guestLeaveTimer !== null) {
+          window.clearTimeout(this.guestLeaveTimer);
+          this.guestLeaveTimer = null;
+        }
+        this.guestOpenFailures = 0;
         this.isHost = false;
         this.connected = true;
         this.callbacks.onStatusChange?.('connected');
@@ -431,27 +530,20 @@ export class PeerRoomTransport {
           conn.send({
             type: 'slot:claim',
             characterId: claim.characterId,
+            clientId: this.clientId,
             initialState: claim.initialState,
           });
         } else if (this.claimedCharacter) {
           conn.send({
             type: 'slot:claim',
             characterId: this.claimedCharacter,
+            clientId: this.clientId,
             initialState: this.pendingLocalState ?? undefined,
           });
         }
 
-        if (this.pendingOutgoing.length > 0) {
-          const queue = [...this.pendingOutgoing];
-          this.pendingOutgoing = [];
-          for (const queued of queue) {
-            try {
-              conn.send(queued);
-            } catch {
-              this.pendingOutgoing.push(queued);
-            }
-          }
-        }
+        // Reenvia mensagens e ações que ficaram na fila durante a reconexão
+        this.flushPendingOutgoing(conn);
       });
 
       conn.on('data', (raw) => {
@@ -471,42 +563,86 @@ export class PeerRoomTransport {
       });
 
       conn.on('close', () => {
-        window.clearTimeout(openTimeout);
+        this.clearConnectTimeout();
         if (this.destroyed || seq !== this.sessionSeq) return;
         const wasConnected = this.connected;
         this.connected = false;
         this.guestConn = null;
         if (wasConnected) {
-          const other: CharacterId = this.claimedCharacter === 'marcos' ? 'noy' : 'marcos';
-          if (this.claimedCharacter) {
-            this.callbacks.onRemotePlayerLeft?.(other);
-          }
           this.callbacks.onStatusChange?.('connecting');
+          // Aguarda um pouco antes de esconder o outro personagem para evitar piscar
+          if (this.guestLeaveTimer !== null) {
+            window.clearTimeout(this.guestLeaveTimer);
+          }
+          this.guestLeaveTimer = window.setTimeout(() => {
+            this.guestLeaveTimer = null;
+            if (!this.connected && this.claimedCharacter) {
+              const other: CharacterId = this.claimedCharacter === 'marcos' ? 'noy' : 'marcos';
+              this.callbacks.onRemotePlayerLeft?.(other);
+            }
+          }, DISCONNECT_GRACE_MS);
         }
-        this.scheduleRetry(seq, 700);
+        this.scheduleRetry(seq, 650);
       });
 
       conn.on('error', () => {
-        window.clearTimeout(openTimeout);
+        this.clearConnectTimeout();
         if (this.destroyed || seq !== this.sessionSeq) return;
         if (!this.connected) {
-          this.scheduleRetry(seq, 1000);
+          this.handleGuestOpenFailure(seq);
         }
       });
     });
 
+    peer.on('disconnected', () => {
+      if (this.destroyed || seq !== this.sessionSeq) return;
+      try {
+        peer.reconnect();
+      } catch {
+        this.scheduleRetry(seq, 1200);
+      }
+    });
+
     peer.on('error', (err) => {
+      this.clearConnectTimeout();
       if (this.destroyed || seq !== this.sessionSeq) return;
       if (err.type === 'peer-unavailable') {
-        // O Host saiu entre a primeira e a segunda tentativa — assume como Host!
+        // O Host saiu entre as tentativas — volta a tentar assumir como Host!
         this.teardownPeer();
         this.scheduleRetry(seq, 350);
         return;
       }
       if (!this.connected) {
-        this.scheduleRetry(seq, 1200);
+        this.handleGuestOpenFailure(seq);
       }
     });
+  }
+
+  private handleGuestOpenFailure(seq: number): void {
+    this.guestOpenFailures += 1;
+    // Se o ID principal ficou preso no servidor PeerJS (ex: após recarregar a aba),
+    // alterna para a sala reserva `-2` na 2ª falha consecutiva.
+    if (this.guestOpenFailures >= 2) {
+      this.guestOpenFailures = 0;
+      this.roomSlotIndex = (this.roomSlotIndex + 1) % ROOM_ID_SLOTS.length;
+    }
+    this.teardownPeer();
+    this.scheduleRetry(seq, 700);
+  }
+
+  private flushPendingOutgoing(conn: DataConnection): void {
+    if (this.pendingOutgoing.length === 0) return;
+    const snapshot = [...this.pendingOutgoing];
+    for (const queued of snapshot) {
+      try {
+        conn.send(queued);
+        if (queued.type !== 'dialogue:send') {
+          this.pendingOutgoing = this.pendingOutgoing.filter((q) => q !== queued);
+        }
+      } catch {
+        break;
+      }
+    }
   }
 
   private buildHostSnapshot(forKey: string): RoomSnapshot {
@@ -522,6 +658,7 @@ export class PeerRoomTransport {
         noy: this.hostPlayers.noy,
       },
       dialogueHistory: this.hostDialogue,
+      dialogueEpoch: this.hostDialogueEpoch,
       assignedSlot: slot?.characterId ?? null,
       radioState: this.hostRadioState,
     };
@@ -546,19 +683,51 @@ export class PeerRoomTransport {
     if (!peerSlot) return;
     peerSlot.lastSeenAt = Date.now();
 
+    if (msg.type === 'room:request_state') {
+      this.sendToPeer(senderKey, {
+        type: 'room:state',
+        room: this.buildHostSnapshot(senderKey),
+      });
+      return;
+    }
+
     if (msg.type === 'slot:claim') {
       const characterId = msg.characterId;
       if (!VALID_CHARACTERS.has(characterId)) return;
-      const currentOwner = this.hostSlotOwners[characterId];
-      if (currentOwner && currentOwner !== senderKey) {
-        this.sendToPeer(senderKey, {
-          type: 'slot:rejected',
-          characterId,
-          reason: `${characterId === 'marcos' ? 'Marcos' : 'Noy'} já está sendo controlado por outro jogador.`,
-          room: this.buildHostSnapshot(senderKey),
-        });
-        return;
+      const incomingClientId = msg.clientId?.trim() || senderKey;
+      peerSlot.clientId = incomingClientId;
+
+      const currentOwnerKey = this.hostSlotOwners[characterId];
+      if (currentOwnerKey && currentOwnerKey !== senderKey) {
+        const ownerSlot = this.hostPeers.get(currentOwnerKey);
+        const samePlayerReconnecting =
+          ownerSlot && ownerSlot.clientId === incomingClientId;
+
+        if (samePlayerReconnecting) {
+          // Mesma aba reconectando com novo ID PeerJS — migra o slot sem piscar nem rejeitar!
+          if (ownerSlot.leaveTimer !== null) {
+            window.clearTimeout(ownerSlot.leaveTimer);
+            ownerSlot.leaveTimer = null;
+          }
+          if (ownerSlot.conn && ownerSlot.conn !== peerSlot.conn) {
+            try {
+              ownerSlot.conn.close();
+            } catch {
+              // Sem ação
+            }
+          }
+          this.hostPeers.delete(currentOwnerKey);
+        } else {
+          this.sendToPeer(senderKey, {
+            type: 'slot:rejected',
+            characterId,
+            reason: `${characterId === 'marcos' ? 'Marcos' : 'Noy'} já está sendo controlado por outro jogador.`,
+            room: this.buildHostSnapshot(senderKey),
+          });
+          return;
+        }
       }
+
       if (peerSlot.characterId && peerSlot.characterId !== characterId) {
         this.releaseHostSlot(senderKey);
       }
@@ -621,10 +790,14 @@ export class PeerRoomTransport {
     }
 
     if (msg.type === 'dialogue:send') {
-      // Bloqueio estrito: cada jogador fala apenas pelo próprio personagem
       const characterId: CharacterId = peerSlot.characterId ?? msg.characterId;
       if (!VALID_CHARACTERS.has(characterId)) return;
-      if (this.hostSeenDialogue.has(msg.id)) return;
+      const existingMsg = this.hostDialogue.find((m) => m.id === msg.id);
+      if (existingMsg) {
+        // Re-ecoa como ACK caso o remetente ainda não tenha confirmado
+        this.sendToPeer(senderKey, { type: 'dialogue:message', message: existingMsg });
+        return;
+      }
       const text = msg.text.replace(/\s+/g, ' ').trim().slice(0, MAX_DIALOGUE_LENGTH);
       if (!text) return;
       const message: DialogueMessage = {
@@ -638,12 +811,14 @@ export class PeerRoomTransport {
       if (this.hostDialogue.length > MAX_DIALOGUE_HISTORY) {
         this.hostDialogue.shift();
       }
+      // Envia para TODOS (incluindo remetente como confirmação de entrega!)
       this.broadcastFromHost({ type: 'dialogue:message', message });
       return;
     }
 
     if (msg.type === 'dialogue:clear') {
       this.hostDialogue = [];
+      this.hostDialogueEpoch += 1;
       this.hostSeenDialogue.clear();
       this.broadcastFromHost({ type: 'dialogue:cleared' });
       return;
@@ -740,31 +915,65 @@ export class PeerRoomTransport {
     }
   }
 
+  private noteRoomSnapshot(room: RoomSnapshot): void {
+    const history = room.dialogueHistory ?? [];
+    this.lastSeenDialogueCount = history.length;
+    this.lastSeenDialogueId = history.length > 0 ? history[history.length - 1].id : null;
+    if (typeof room.dialogueEpoch === 'number') {
+      this.lastSeenDialogueEpoch = room.dialogueEpoch;
+    }
+    if (room.radioState && room.radioState.updatedAt > this.lastSeenRadioAt) {
+      this.lastSeenRadioAt = room.radioState.updatedAt;
+    }
+    // Remove da fila mensagens que já estão confirmadas no histórico da sala
+    if (this.pendingOutgoing.length > 0 && history.length > 0) {
+      const confirmedIds = new Set(history.map((m) => m.id));
+      this.pendingOutgoing = this.pendingOutgoing.filter(
+        (q) => q.type !== 'dialogue:send' || !confirmedIds.has(q.id),
+      );
+    }
+  }
+
   private deliverServerMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case 'room:state':
+        this.noteRoomSnapshot(msg.room);
         this.callbacks.onRoomState?.(msg.room);
         break;
       case 'slot:claimed':
         this.claimedCharacter = msg.characterId;
+        this.noteRoomSnapshot(msg.room);
         this.callbacks.onSlotClaimed?.(msg.characterId, msg.room);
         break;
       case 'slot:rejected':
         if (this.claimedCharacter === msg.characterId) {
           this.claimedCharacter = null;
         }
+        this.noteRoomSnapshot(msg.room);
         this.callbacks.onSlotRejected?.(msg.characterId, msg.reason, msg.room);
         break;
       case 'player:state':
+        if (this.guestLeaveTimer !== null) {
+          window.clearTimeout(this.guestLeaveTimer);
+          this.guestLeaveTimer = null;
+        }
         this.callbacks.onRemotePlayerState?.(msg.state);
         break;
       case 'player:left':
         this.callbacks.onRemotePlayerLeft?.(msg.characterId);
         break;
       case 'dialogue:message':
+        this.pendingOutgoing = this.pendingOutgoing.filter(
+          (q) => q.type !== 'dialogue:send' || q.id !== msg.message.id,
+        );
+        this.lastSeenDialogueId = msg.message.id;
+        this.lastSeenDialogueCount += 1;
         this.callbacks.onDialogueMessage?.(msg.message);
         break;
       case 'dialogue:cleared':
+        this.lastSeenDialogueCount = 0;
+        this.lastSeenDialogueId = null;
+        this.lastSeenDialogueEpoch += 1;
         this.callbacks.onDialogueCleared?.();
         break;
       case 'flower:transferred':
@@ -774,8 +983,29 @@ export class PeerRoomTransport {
         this.callbacks.onFlowerTransferRejected?.(msg.id, msg.reason);
         break;
       case 'radio:state':
+        if (msg.state.updatedAt > this.lastSeenRadioAt) {
+          this.lastSeenRadioAt = msg.state.updatedAt;
+        }
         this.callbacks.onRadioState?.(msg.state);
         break;
+      case 'sync:digest': {
+        const outOfSync =
+          msg.dialogueEpoch !== this.lastSeenDialogueEpoch ||
+          msg.lastDialogueId !== this.lastSeenDialogueId ||
+          msg.dialogueCount !== this.lastSeenDialogueCount ||
+          msg.radioUpdatedAt > this.lastSeenRadioAt;
+        if (outOfSync && this.guestConn?.open) {
+          try {
+            this.guestConn.send({ type: 'room:request_state' });
+          } catch {
+            // Sem ação
+          }
+        }
+        if (!this.isHost && this.guestConn?.open && this.pendingOutgoing.length > 0) {
+          this.flushPendingOutgoing(this.guestConn);
+        }
+        break;
+      }
     }
   }
 
@@ -788,17 +1018,35 @@ export class PeerRoomTransport {
       if (this.isHost) {
         const now = Date.now();
         let changed = false;
+        const digest: ServerToClientMessage = {
+          type: 'sync:digest',
+          dialogueCount: this.hostDialogue.length,
+          lastDialogueId:
+            this.hostDialogue.length > 0
+              ? this.hostDialogue[this.hostDialogue.length - 1].id
+              : null,
+          dialogueEpoch: this.hostDialogueEpoch,
+          radioUpdatedAt: this.hostRadioState?.updatedAt ?? 0,
+          slots: {
+            marcos: this.hostSlotOwners.marcos !== null,
+            noy: this.hostSlotOwners.noy !== null,
+          },
+        };
         for (const [key, slot] of [...this.hostPeers.entries()]) {
           if (key === '__host__') continue;
           if (slot.conn?.open) {
             try {
               slot.conn.send({ type: 'ping' });
+              slot.conn.send(digest);
             } catch {
               // Caiu
             }
           }
           const age = now - slot.createdAt;
           if ((!slot.conn?.open && age >= 12_000) || now - slot.lastSeenAt > 35_000) {
+            if (slot.leaveTimer !== null) {
+              window.clearTimeout(slot.leaveTimer);
+            }
             this.releaseHostSlot(key);
             this.hostPeers.delete(key);
             changed = true;
@@ -810,11 +1058,12 @@ export class PeerRoomTransport {
       } else if (this.guestConn?.open) {
         try {
           this.guestConn.send({ type: 'ping' });
+          this.flushPendingOutgoing(this.guestConn);
         } catch {
           // Sem ação
         }
       }
-    }, 3000);
+    }, 2800);
   }
 
   private scheduleRetry(seq: number, delayMs: number): void {
@@ -830,6 +1079,19 @@ export class PeerRoomTransport {
     }, delayMs);
   }
 
+  private safeDestroyPeer(p: Peer): void {
+    try {
+      p.disconnect();
+    } catch {
+      // Sem ação
+    }
+    try {
+      p.destroy();
+    } catch {
+      // Sem ação
+    }
+  }
+
   private teardownPeer(): void {
     this.clearConnectTimeout();
     if (this.guestConn) {
@@ -843,16 +1105,7 @@ export class PeerRoomTransport {
     if (this.peer) {
       const p = this.peer;
       this.peer = null;
-      try {
-        p.disconnect();
-      } catch {
-        // Sem ação
-      }
-      try {
-        p.destroy();
-      } catch {
-        // Sem ação
-      }
+      this.safeDestroyPeer(p);
     }
   }
 
@@ -872,6 +1125,10 @@ export class PeerRoomTransport {
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.guestLeaveTimer !== null) {
+      window.clearTimeout(this.guestLeaveTimer);
+      this.guestLeaveTimer = null;
     }
   }
 }

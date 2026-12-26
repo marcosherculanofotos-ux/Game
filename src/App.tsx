@@ -283,7 +283,7 @@ export default function App() {
         const older: DialogueMessage[] = [];
         const recent: DialogueMessage[] = [];
         for (const m of fresh) {
-          if (modeRef.current === 'PLAYING' && now - m.timestamp < 10_000) {
+          if (modeRef.current === 'PLAYING' && Math.abs(now - m.timestamp) < 15_000) {
             recent.push(m);
           } else {
             older.push(m);
@@ -458,6 +458,11 @@ export default function App() {
 
     return () => {
       window.clearTimeout(timer);
+      if (joinTimerRef.current !== null) {
+        window.clearTimeout(joinTimerRef.current);
+        joinTimerRef.current = null;
+      }
+      isJoiningSlotRef.current = false;
       setIsJoiningSlot(false);
       if (mpClientRef.current) {
         mpClientRef.current.disconnect();

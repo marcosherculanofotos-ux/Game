@@ -1,6 +1,7 @@
 import type { CharacterId } from '../types';
 import type { FlowerType } from '../world/flowers';
 import type {
+  ClientToServerMessage,
   ConnectionStatus,
   DialogueMessage,
   FlowerTransferEvent,
@@ -9,6 +10,7 @@ import type {
   RoomSnapshot,
 } from './types';
 import { PeerRoomTransport } from './PeerRoomTransport';
+import { ServerRoomTransport } from './ServerRoomTransport';
 
 export interface MultiplayerCallbacks {
   onStatusChange?: (status: ConnectionStatus) => void;
@@ -23,6 +25,23 @@ export interface MultiplayerCallbacks {
   onFlowerTransferred?: (transfer: FlowerTransferEvent) => void;
   onFlowerTransferRejected?: (id: string, reason: string) => void;
   onRadioState?: (state: RadioSyncState) => void;
+}
+
+const CLIENT_ID_STORAGE_KEY = 'nmv_mp_client_id';
+
+export function getOrCreateClientId(): string {
+  if (typeof window === 'undefined') {
+    return `cli_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  try {
+    const existing = window.sessionStorage.getItem(CLIENT_ID_STORAGE_KEY);
+    if (existing && existing.length >= 6) return existing;
+    const created = `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    window.sessionStorage.setItem(CLIENT_ID_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }
 }
 
 export function sanitizeRoomId(raw: string | null | undefined): string {
@@ -49,16 +68,51 @@ export function buildRoomShareUrl(roomId: string): string {
 
 type LocalStatePayload = Omit<RemotePlayerState, 'characterId' | 'updatedAt'>;
 
+interface ActiveTransport {
+  isConnected(): boolean;
+  connect(roomId: string): void;
+  disconnect(): void;
+  sendAction(msg: ClientToServerMessage): void;
+  sendPlayerState(state: LocalStatePayload): void;
+}
+
+async function detectRoomBackend(roomId: string): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return false;
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 1400);
+  try {
+    const res = await fetch(`/api/room-status?room=${encodeURIComponent(roomId)}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return false;
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('application/json')) return false;
+    const data = (await res.json()) as { roomId?: unknown };
+    return typeof data?.roomId === 'string';
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
 /**
- * Cliente multiplayer simples e unificado (WebRTC P2P via PeerJS).
- * Funciona de forma idêntica em qualquer hospedagem estática (Vercel, GitHub Pages,
- * AI Studio preview, celular e computador) — sem precisar de Firebase nem servidor backend.
- * Um jogador cria a sala pelo nome, copia o link (?room=...) e o outro entra na mesma cena.
+ * Cliente multiplayer híbrido e automático:
+ * - Em ambientes com servidor Express (`/api/room-status` retornando JSON, ex: preview/Node),
+ *   usa WebSocket (`/ws`) com fallback HTTP (`/api/mp/sync`) — conexão imediata e sem falhas de NAT.
+ * - Em hospedagens estáticas sem servidor (ex: Vercel `https://noymarcos.vercel.app/`),
+ *   usa PeerJS WebRTC P2P com reconexão estável, tolerância anti-flicker, chat confirmado e rádio sincronizado.
  */
 export class MultiplayerClient {
   private roomId = 'vila';
   private callbacks: MultiplayerCallbacks;
-  private peer: PeerRoomTransport | null = null;
+  private transport: ActiveTransport | null = null;
+  private connectSeq = 0;
+  private destroyed = false;
+  private pendingActions: ClientToServerMessage[] = [];
+  private pendingClaim: { characterId: CharacterId; initialState?: LocalStatePayload } | null = null;
 
   constructor(callbacks: MultiplayerCallbacks = {}) {
     this.callbacks = callbacks;
@@ -69,20 +123,52 @@ export class MultiplayerClient {
   }
 
   public isConnected(): boolean {
-    return this.peer?.isConnected() ?? false;
+    return this.transport?.isConnected() ?? false;
   }
 
   public connect(roomId?: string): void {
     this.roomId = sanitizeRoomId(roomId ?? getInitialRoomId());
-    this.peer?.disconnect();
-    const transport = new PeerRoomTransport(this.callbacks);
-    this.peer = transport;
-    transport.connect(this.roomId);
+    this.destroyed = false;
+    this.connectSeq += 1;
+    const seq = this.connectSeq;
+    this.transport?.disconnect();
+    this.transport = null;
+    this.callbacks.onStatusChange?.('connecting');
+
+    void detectRoomBackend(this.roomId).then((hasBackend) => {
+      if (this.destroyed || seq !== this.connectSeq) return;
+      const transport: ActiveTransport = hasBackend
+        ? new ServerRoomTransport(this.callbacks)
+        : new PeerRoomTransport(this.callbacks);
+      this.transport = transport;
+      transport.connect(this.roomId);
+
+      if (this.pendingClaim) {
+        const claim = this.pendingClaim;
+        this.pendingClaim = null;
+        transport.sendAction({
+          type: 'slot:claim',
+          characterId: claim.characterId,
+          initialState: claim.initialState,
+        });
+      }
+      if (this.pendingActions.length > 0) {
+        const queued = [...this.pendingActions];
+        this.pendingActions = [];
+        for (const msg of queued) {
+          transport.sendAction(msg);
+        }
+      }
+    });
   }
 
   public disconnect(): void {
-    this.peer?.disconnect();
-    this.peer = null;
+    this.destroyed = true;
+    this.connectSeq += 1;
+    this.pendingClaim = null;
+    this.pendingActions = [];
+    this.transport?.disconnect();
+    this.transport = null;
     this.callbacks.onStatusChange?.('disconnected');
   }
 
@@ -90,23 +176,28 @@ export class MultiplayerClient {
     characterId: CharacterId,
     initialState?: LocalStatePayload,
   ): void {
-    this.peer?.sendAction({ type: 'slot:claim', characterId, initialState });
+    if (!this.transport) {
+      this.pendingClaim = { characterId, initialState };
+      return;
+    }
+    this.transport.sendAction({ type: 'slot:claim', characterId, initialState });
   }
 
   public releaseSlot(): void {
-    this.peer?.sendAction({ type: 'slot:release' });
+    this.pendingClaim = null;
+    this.transport?.sendAction({ type: 'slot:release' });
   }
 
   public sendPlayerState(state: LocalStatePayload): void {
-    this.peer?.sendPlayerState(state);
+    this.transport?.sendPlayerState(state);
   }
 
   public sendDialogue(id: string, characterId: CharacterId, text: string): void {
-    this.peer?.sendAction({ type: 'dialogue:send', id, characterId, text });
+    this.sendOrQueue({ type: 'dialogue:send', id, characterId, text });
   }
 
   public clearDialogue(): void {
-    this.peer?.sendAction({ type: 'dialogue:clear' });
+    this.sendOrQueue({ type: 'dialogue:clear' });
   }
 
   public sendFlowerTransfer(
@@ -114,12 +205,26 @@ export class MultiplayerClient {
     toCharacterId: CharacterId,
     flowerType: FlowerType,
   ): void {
-    this.peer?.sendAction({ type: 'flower:transfer', id, toCharacterId, flowerType });
+    this.sendOrQueue({ type: 'flower:transfer', id, toCharacterId, flowerType });
   }
 
   public sendRadioState(
     state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'>,
   ): void {
-    this.peer?.sendAction({ type: 'radio:sync', state });
+    this.sendOrQueue({ type: 'radio:sync', state });
+  }
+
+  private sendOrQueue(msg: ClientToServerMessage): void {
+    if (this.transport) {
+      this.transport.sendAction(msg);
+      return;
+    }
+    if (msg.type === 'radio:sync') {
+      this.pendingActions = this.pendingActions.filter((q) => q.type !== 'radio:sync');
+    }
+    this.pendingActions.push(msg);
+    if (this.pendingActions.length > 30) {
+      this.pendingActions.shift();
+    }
   }
 }

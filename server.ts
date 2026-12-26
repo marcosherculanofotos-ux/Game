@@ -41,6 +41,22 @@ interface FlowerTransferEvent {
   timestamp: number;
 }
 
+interface RadioSyncSlot {
+  id: number;
+  url: string;
+  label: string;
+}
+
+interface RadioSyncState {
+  activeSlot: number | null;
+  videoId: string | null;
+  url: string;
+  isPlaying: boolean;
+  slots: RadioSyncSlot[];
+  updatedAt: number;
+  updatedBy: CharacterId;
+}
+
 interface ClientConn {
   id: string;
   transport: 'ws' | 'http';
@@ -49,6 +65,7 @@ interface ClientConn {
   characterId: CharacterId | null;
   alive: boolean;
   lastSeenAt: number;
+  disconnectTimer: NodeJS.Timeout | null;
 }
 
 interface RoomState {
@@ -61,6 +78,7 @@ interface RoomState {
   recentTransfers: FlowerTransferEvent[];
   seenDialogueIds: Set<string>;
   seenTransferIds: Set<string>;
+  radioState: RadioSyncState | null;
 }
 
 const PORT = 3000;
@@ -115,8 +133,9 @@ function getOrCreateRoom(roomId: string): RoomState {
       recentTransfers: [],
       seenDialogueIds: new Set<string>(),
       seenTransferIds: new Set<string>(),
+      radioState: null,
     };
-    rooms.set(roomId, room);
+  rooms.set(roomId, room);
   }
   return room;
 }
@@ -144,6 +163,7 @@ function buildRoomSnapshot(room: RoomState, assignedSlot: CharacterId | null) {
     dialogueEpoch: room.dialogueEpoch,
     recentTransfers: room.recentTransfers,
     assignedSlot,
+    radioState: room.radioState,
   };
 }
 
@@ -233,6 +253,10 @@ function releaseSlot(room: RoomState, conn: ClientConn): void {
 }
 
 function removeClient(room: RoomState, conn: ClientConn): void {
+  if (conn.disconnectTimer) {
+    clearTimeout(conn.disconnectTimer);
+    conn.disconnectTimer = null;
+  }
   releaseSlot(room, conn);
   if (room.clients.get(conn.id) === conn) {
     room.clients.delete(conn.id);
@@ -244,9 +268,28 @@ function removeClient(room: RoomState, conn: ClientConn): void {
   }
 }
 
+function scheduleRemoveClient(room: RoomState, conn: ClientConn, delayMs = 4000): void {
+  if (conn.disconnectTimer) {
+    clearTimeout(conn.disconnectTimer);
+  }
+  conn.disconnectTimer = setTimeout(() => {
+    conn.disconnectTimer = null;
+    if (room.clients.get(conn.id) === conn && (!conn.ws || conn.ws.readyState !== WebSocket.OPEN)) {
+      if (conn.transport === 'http' && Date.now() - conn.lastSeenAt < HTTP_CLIENT_TIMEOUT_MS) {
+        return;
+      }
+      removeClient(room, conn);
+    }
+  }, delayMs);
+}
+
 function registerOrRefreshHttpClient(room: RoomState, clientId: string): ClientConn {
   const existing = room.clients.get(clientId);
   if (existing) {
+    if (existing.disconnectTimer) {
+      clearTimeout(existing.disconnectTimer);
+      existing.disconnectTimer = null;
+    }
     existing.alive = true;
     existing.lastSeenAt = Date.now();
     // Se antes estava como WS e caiu para HTTP, mantém o slot sem derrubar
@@ -264,6 +307,7 @@ function registerOrRefreshHttpClient(room: RoomState, clientId: string): ClientC
     characterId: null,
     alive: true,
     lastSeenAt: Date.now(),
+    disconnectTimer: null,
   };
   room.clients.set(clientId, conn);
   return conn;
@@ -446,6 +490,48 @@ function processRoomMessage(
     return payload;
   }
 
+  if (type === 'radio:sync') {
+    const rawState =
+      msg.state && typeof msg.state === 'object' ? (msg.state as Record<string, unknown>) : null;
+    if (!rawState) return null;
+    const rawSlots = Array.isArray(rawState.slots) ? rawState.slots : [];
+    const slots: RadioSyncSlot[] = rawSlots.slice(0, 3).map((item, idx) => {
+      const s = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+      return {
+        id: typeof s.id === 'number' && Number.isFinite(s.id) ? s.id : idx,
+        url: typeof s.url === 'string' ? s.url.slice(0, 500) : '',
+        label: typeof s.label === 'string' ? s.label.slice(0, 40) : `Música ${idx + 1}`,
+      };
+    });
+    const activeSlot =
+      typeof rawState.activeSlot === 'number' &&
+      Number.isInteger(rawState.activeSlot) &&
+      rawState.activeSlot >= 0 &&
+      rawState.activeSlot <= 2
+        ? rawState.activeSlot
+        : null;
+    const state: RadioSyncState = {
+      activeSlot,
+      videoId: typeof rawState.videoId === 'string' ? rawState.videoId.slice(0, 32) : null,
+      url: typeof rawState.url === 'string' ? rawState.url.slice(0, 500) : '',
+      isPlaying: Boolean(rawState.isPlaying),
+      slots,
+      updatedAt: Date.now(),
+      updatedBy: conn.characterId ?? 'marcos',
+    };
+    room.radioState = state;
+    const payload = { type: 'radio:state', state };
+    broadcastRoomWs(room, payload, conn);
+    return payload;
+  }
+
+  if (type === 'room:request_state') {
+    return {
+      type: 'room:state',
+      room: buildRoomSnapshot(room, conn.characterId),
+    };
+  }
+
   return null;
 }
 
@@ -570,6 +656,10 @@ async function startServer(): Promise<void> {
     const existing = room.clients.get(clientId);
     let conn: ClientConn;
     if (existing) {
+      if (existing.disconnectTimer) {
+        clearTimeout(existing.disconnectTimer);
+        existing.disconnectTimer = null;
+      }
       if (existing.ws && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN) {
         existing.ws.close();
       }
@@ -587,6 +677,7 @@ async function startServer(): Promise<void> {
         characterId: null,
         alive: true,
         lastSeenAt: Date.now(),
+        disconnectTimer: null,
       };
       room.clients.set(clientId, conn);
     }
@@ -621,15 +712,17 @@ async function startServer(): Promise<void> {
     });
 
     ws.on('close', () => {
-      // Só remove se este socket ainda for o ativo desse clientId
+      // Aguarda um pequeno intervalo para reconexões curtas não fazerem o jogador piscar
       if (room.clients.get(conn.id)?.ws === ws) {
-        removeClient(room, conn);
+        conn.ws = null;
+        scheduleRemoveClient(room, conn, 4000);
       }
     });
 
     ws.on('error', () => {
       if (room.clients.get(conn.id)?.ws === ws) {
-        removeClient(room, conn);
+        conn.ws = null;
+        scheduleRemoveClient(room, conn, 4000);
       }
     });
   });

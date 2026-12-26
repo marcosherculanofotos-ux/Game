@@ -68,13 +68,14 @@ export interface FlowerTransferEvent {
 }
 
 export type ClientToServerMessage =
-  | { type: 'slot:claim'; characterId: CharacterId; initialState?: Omit<RemotePlayerState, 'characterId' | 'updatedAt'> }
+  | { type: 'slot:claim'; characterId: CharacterId; clientId?: string; initialState?: Omit<RemotePlayerState, 'characterId' | 'updatedAt'> }
   | { type: 'slot:release' }
   | { type: 'player:state'; state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'> }
   | { type: 'dialogue:send'; id: string; characterId: CharacterId; text: string }
   | { type: 'dialogue:clear' }
   | { type: 'flower:transfer'; id: string; toCharacterId: CharacterId; flowerType: FlowerType }
-  | { type: 'radio:sync'; state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'> };
+  | { type: 'radio:sync'; state: Omit<RadioSyncState, 'updatedAt' | 'updatedBy'> }
+  | { type: 'room:request_state' };
 
 export type ServerToClientMessage =
   | { type: 'room:state'; room: RoomSnapshot }
@@ -86,4 +87,5 @@ export type ServerToClientMessage =
   | { type: 'dialogue:cleared' }
   | { type: 'flower:transferred'; transfer: FlowerTransferEvent }
   | { type: 'flower:transfer_rejected'; id: string; reason: string }
-  | { type: 'radio:state'; state: RadioSyncState };
+  | { type: 'radio:state'; state: RadioSyncState }
+  | { type: 'sync:digest'; dialogueCount: number; lastDialogueId: string | null; dialogueEpoch: number; radioUpdatedAt: number; slots: Record<CharacterId, boolean> };
