@@ -132,6 +132,15 @@ export interface PlayerState {
   isSwimming: boolean;
 }
 
+export type WorldSceneId = 'village' | 'house_downstairs' | 'house_upstairs';
+
+export type HousePromptId =
+  | 'enter_house'
+  | 'exit_house'
+  | 'stairs_up'
+  | 'stairs_down'
+  | 'view_portrait';
+
 export interface TelemetrySnapshot {
   xMeters: number;
   yMeters: number;
@@ -149,6 +158,8 @@ export interface TelemetrySnapshot {
   fishingPhase: 'idle' | 'casting' | 'waiting' | 'bite' | 'caught';
   chairState: 'idle' | 'near_left' | 'near_right' | 'sitting_left' | 'sitting_right';
   radioNear?: boolean;
+  scene: WorldSceneId;
+  housePrompt: HousePromptId | null;
 }
 
 export type CharacterId = 'marcos' | 'noy';

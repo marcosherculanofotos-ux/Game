@@ -23,6 +23,7 @@ interface RemotePlayerState {
   isSwimming: boolean;
   heldBouquet: string | null;
   isSeated: boolean;
+  scene: 'village' | 'house_downstairs' | 'house_upstairs';
   updatedAt: number;
 }
 
@@ -63,6 +64,7 @@ interface ClientConn {
   ws: WebSocket | null;
   roomId: string;
   characterId: CharacterId | null;
+  selectingCharacterId?: CharacterId | null;
   alive: boolean;
   lastSeenAt: number;
   disconnectTimer: NodeJS.Timeout | null;
@@ -190,12 +192,23 @@ function pruneRecentWorldEvents(room: RoomState): void {
 function buildRoomSnapshot(room: RoomState, assignedSlot: CharacterId | null) {
   pruneRecentTransfers(room);
   pruneRecentWorldEvents(room);
+  const selectingSlots: Record<CharacterId, boolean> = { marcos: false, noy: false };
+  for (const client of room.clients.values()) {
+    if (
+      !client.characterId &&
+      client.selectingCharacterId &&
+      !room.slotOwners[client.selectingCharacterId]
+    ) {
+      selectingSlots[client.selectingCharacterId] = true;
+    }
+  }
   return {
     roomId: room.roomId,
     slots: {
       marcos: room.slotOwners.marcos !== null,
       noy: room.slotOwners.noy !== null,
     },
+    selectingSlots,
     players: {
       marcos: room.players.marcos,
       noy: room.players.noy,
@@ -280,6 +293,10 @@ function sanitizePlayerState(
     isSwimming: Boolean(raw.isSwimming),
     heldBouquet,
     isSeated: Boolean(raw.isSeated),
+    scene:
+      raw.scene === 'house_downstairs' || raw.scene === 'house_upstairs'
+        ? raw.scene
+        : 'village',
     updatedAt: Date.now(),
   };
 }
@@ -387,6 +404,7 @@ function processRoomMessage(
     }
 
     conn.characterId = characterId;
+    conn.selectingCharacterId = null;
     room.slotOwners[characterId] = conn;
     const initialRaw =
       msg.initialState && typeof msg.initialState === 'object'
@@ -404,7 +422,21 @@ function processRoomMessage(
     return reply;
   }
 
+  if (type === 'slot:selecting') {
+    const requested = msg.characterId;
+    if (requested === null) {
+      conn.selectingCharacterId = null;
+    } else if (typeof requested === 'string' && VALID_CHARACTERS.has(requested as CharacterId)) {
+      conn.selectingCharacterId = requested as CharacterId;
+    } else {
+      return null;
+    }
+    broadcastRoomStateWs(room);
+    return null;
+  }
+
   if (type === 'slot:release') {
+    conn.selectingCharacterId = null;
     releaseSlot(room, conn);
     broadcastRoomStateWs(room);
     return {

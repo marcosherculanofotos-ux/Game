@@ -93,6 +93,26 @@ import {
   type WorldCrab,
   type WorldProp,
 } from '../world/worldMap';
+import {
+  COUPLE_PORTRAIT_IMG_SRC,
+  HOUSE_DOWNSTAIRS_IMG_SRC,
+  HOUSE_DOWNSTAIRS_STAIRS_UP_RECT,
+  HOUSE_DOWNSTAIRS_STEAM_POINTS,
+  HOUSE_DOWNSTAIRS_TV_SCREEN,
+  HOUSE_DOWNSTAIRS_EXIT_RECT,
+  HOUSE_PORTRAIT_PLACEMENT,
+  HOUSE_ROOM_HEIGHT,
+  HOUSE_ROOM_WIDTH,
+  HOUSE_UPSTAIRS_BATH_WALL_POLY,
+  HOUSE_UPSTAIRS_IMG_SRC,
+  HOUSE_UPSTAIRS_LAMP_POINTS,
+  HOUSE_UPSTAIRS_STAIRS_DOWN_RECT,
+  HOUSE_UPSTAIRS_STEAM_POINTS,
+  getExteriorHouseDoorInfo,
+  isPlayerBehindBathroomWall,
+  type HousePromptId,
+} from '../world/houseInterior';
+import type { WorldSceneId } from '../types';
 import type { ParticlePool } from './ParticlePool';
 
 type SwingPoseKey = 'fwd' | 'mid' | 'back';
@@ -231,6 +251,8 @@ export class GameRenderer {
   private remoteSmoothId: CharacterId | null = null;
   private lastValidRemoteImg: HTMLImageElement | null = null;
   private lastValidRemoteImgChar: CharacterId | null = null;
+  private lastInteriorScale = 1;
+  private lastSceneRendered: WorldSceneId = 'village';
   private overheadPhrases = new Map<
     CharacterId,
     { text: string; elapsed: number; duration: number; accent: string }
@@ -324,10 +346,63 @@ export class GameRenderer {
     viewportHeight: number,
   ): { x: number; y: number } {
     const screenCenterX = viewportWidth * 0.5;
-    const screenCenterY = viewportHeight * 0.48;
+    const screenCenterY = this.lastSceneRendered === 'village' ? viewportHeight * 0.48 : viewportHeight * 0.5;
+    const scale = this.lastSceneRendered === 'village' ? 1 : this.lastInteriorScale || 1;
     return {
-      x: screenX - screenCenterX + this.cameraX,
-      y: screenY - screenCenterY + this.cameraY,
+      x: (screenX - screenCenterX) / scale + this.cameraX,
+      y: (screenY - screenCenterY) / scale + this.cameraY,
+    };
+  }
+
+  public getInteriorScale(viewportWidth: number, viewportHeight: number): number {
+    const fit = Math.min(viewportWidth / HOUSE_ROOM_WIDTH, viewportHeight / HOUSE_ROOM_HEIGHT);
+    return Math.max(0.76, Math.min(1.22, fit));
+  }
+
+  public resetInteriorCamera(
+    playerX: number,
+    playerY: number,
+    viewportWidth: number,
+    viewportHeight: number,
+  ): void {
+    const clamped = this.clampInteriorCamera(playerX, playerY, viewportWidth, viewportHeight);
+    this.cameraX = clamped.x;
+    this.cameraY = clamped.y;
+    this.initializedCamera = true;
+  }
+
+  public updateInteriorCamera(
+    dt: number,
+    player: PlayerState,
+    viewportWidth: number,
+    viewportHeight: number,
+  ): void {
+    const target = this.clampInteriorCamera(player.x, player.y, viewportWidth, viewportHeight);
+    if (!this.initializedCamera) {
+      this.cameraX = target.x;
+      this.cameraY = target.y;
+      this.initializedCamera = true;
+    } else {
+      const followRate = 1 - Math.exp(-8.5 * dt);
+      this.cameraX += (target.x - this.cameraX) * followRate;
+      this.cameraY += (target.y - this.cameraY) * followRate;
+    }
+  }
+
+  private clampInteriorCamera(
+    desiredX: number,
+    desiredY: number,
+    viewportWidth: number,
+    viewportHeight: number,
+  ): { x: number; y: number } {
+    const scale = this.getInteriorScale(viewportWidth, viewportHeight);
+    const padX = 28;
+    const padY = 24;
+    const maxOffsetX = Math.max(0, HOUSE_ROOM_WIDTH * 0.5 + padX - (viewportWidth * 0.5) / scale);
+    const maxOffsetY = Math.max(0, HOUSE_ROOM_HEIGHT * 0.5 + padY - (viewportHeight * 0.5) / scale);
+    return {
+      x: Math.max(-maxOffsetX, Math.min(maxOffsetX, desiredX)),
+      y: Math.max(-maxOffsetY, Math.min(maxOffsetY, desiredY)),
     };
   }
 
@@ -346,7 +421,31 @@ export class GameRenderer {
     activeCharacterId: CharacterId,
     remotePlayer: RemotePlayerState | null = null,
     radioPlaying = false,
+    scene: WorldSceneId = 'village',
+    housePrompt: HousePromptId | null = null,
+    sceneFadeAlpha = 0,
   ): void {
+    this.lastSceneRendered = scene;
+    if (scene !== 'village') {
+      this.renderInterior(
+        ctx,
+        viewportWidth,
+        viewportHeight,
+        scene,
+        player,
+        pose,
+        sprites,
+        particles,
+        worldTime,
+        activeCharacterId,
+        remotePlayer,
+        housePrompt,
+        sceneFadeAlpha,
+        world.flowers.heldBouquet,
+      );
+      return;
+    }
+
     const screenCenterX = viewportWidth * 0.5;
     const screenCenterY = viewportHeight * 0.48;
     const camX = Math.round(this.cameraX);
@@ -1426,6 +1525,23 @@ export class GameRenderer {
     // 11. Textos flutuantes de feedback da horta (+1 Cenoura, Regado!, etc.)
     this.drawGardenPopups(ctx, world.garden, screenCenterX, screenCenterY, camX, camY);
 
+    // Brilho sutil e convite visual na porta da casa quando o jogador está perto
+    if (housePrompt === 'enter_house') {
+      const door = getExteriorHouseDoorInfo();
+      const dx = Math.round(screenCenterX + door.centerX - camX);
+      const dy = Math.round(screenCenterY + door.centerY + 8 - camY);
+      const pulse = 0.55 + 0.35 * Math.sin(worldTime * 4.2);
+      ctx.save();
+      const glow = ctx.createRadialGradient(dx, dy, 4, dx, dy, 44);
+      glow.addColorStop(0, `rgba(254, 240, 138, ${0.42 * pulse})`);
+      glow.addColorStop(1, 'rgba(254, 240, 138, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.ellipse(dx, dy, 44, 22, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
     // 12. Frases comemorativas acima da cabeça (ex: "Oba!Flores!")
     this.drawOverheadPhrases(
       ctx,
@@ -1437,6 +1553,338 @@ export class GameRenderer {
       activeCharacterId,
       remotePlayer,
     );
+
+    if (sceneFadeAlpha > 0.005) {
+      ctx.save();
+      ctx.fillStyle = `rgba(18, 14, 16, ${Math.min(1, sceneFadeAlpha)})`;
+      ctx.fillRect(0, 0, viewportWidth, viewportHeight);
+      ctx.restore();
+    }
+  }
+
+  private renderInterior(
+    ctx: CanvasRenderingContext2D,
+    viewportWidth: number,
+    viewportHeight: number,
+    scene: 'house_downstairs' | 'house_upstairs',
+    player: PlayerState,
+    pose: RenderPose,
+    sprites: SpriteLoader,
+    particles: ParticlePool,
+    worldTime: number,
+    activeCharacterId: CharacterId,
+    remotePlayer: RemotePlayerState | null,
+    housePrompt: HousePromptId | null,
+    sceneFadeAlpha: number,
+    heldBouquet: FlowerType | null,
+  ): void {
+    const scale = this.getInteriorScale(viewportWidth, viewportHeight);
+    this.lastInteriorScale = scale;
+
+    // Fundo escuro aconchegante combinando com o recorte da casa rústica
+    ctx.fillStyle = '#2B2629';
+    ctx.fillRect(0, 0, viewportWidth, viewportHeight);
+
+    const screenCenterX = viewportWidth * 0.5;
+    const screenCenterY = viewportHeight * 0.5;
+    const camX = this.cameraX;
+    const camY = this.cameraY;
+
+    ctx.save();
+    ctx.translate(Math.round(screenCenterX), Math.round(screenCenterY));
+    ctx.scale(scale, scale);
+
+    const roomLeft = Math.round(-HOUSE_ROOM_WIDTH * 0.5 - camX);
+    const roomTop = Math.round(-HOUSE_ROOM_HEIGHT * 0.5 - camY);
+
+    // 1. Cenário base do cômodo (térreo ou andar superior)
+    const bgSrc = scene === 'house_downstairs' ? HOUSE_DOWNSTAIRS_IMG_SRC : HOUSE_UPSTAIRS_IMG_SRC;
+    const bgImg = sprites.getImage(bgSrc);
+    if (bgImg && bgImg.naturalWidth > 0) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bgImg, roomLeft, roomTop, HOUSE_ROOM_WIDTH, HOUSE_ROOM_HEIGHT);
+    }
+
+    // 2. Detalhes vivos de cada andar
+    if (scene === 'house_downstairs') {
+      // Quadro na parede com o retrato de Marcos e Noy lado a lado
+      const portraitImg = sprites.getImage(COUPLE_PORTRAIT_IMG_SRC);
+      const px = Math.round(HOUSE_PORTRAIT_PLACEMENT.x - camX - HOUSE_PORTRAIT_PLACEMENT.size * 0.5);
+      const py = Math.round(HOUSE_PORTRAIT_PLACEMENT.y - camY - HOUSE_PORTRAIT_PLACEMENT.size * 0.5);
+      const ps = HOUSE_PORTRAIT_PLACEMENT.size;
+      ctx.save();
+      ctx.fillStyle = 'rgba(20, 14, 10, 0.35)';
+      ctx.fillRect(px + 2, py + 4, ps, ps);
+      if (portraitImg && portraitImg.naturalWidth > 0) {
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(portraitImg, px, py, ps, ps);
+      } else {
+        ctx.fillStyle = '#5c3b28';
+        ctx.fillRect(px, py, ps, ps);
+      }
+      // Brilho suave de vidro / destaque ao chegar perto
+      if (housePrompt === 'view_portrait') {
+        const pulse = 0.5 + 0.45 * Math.sin(worldTime * 4.5);
+        ctx.strokeStyle = `rgba(254, 240, 138, ${0.8 * pulse})`;
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(px - 2, py - 2, ps + 4, ps + 4);
+      }
+      ctx.restore();
+
+      // TV ligada com animação suave de paisagem + brilho quente no tapete
+      const tv = HOUSE_DOWNSTAIRS_TV_SCREEN;
+      const tvX = Math.round(tv.x1 - camX);
+      const tvY = Math.round(tv.y1 - camY);
+      const tvW = Math.round(tv.x2 - tv.x1);
+      const tvH = Math.round(tv.y2 - tv.y1);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(tvX, tvY, tvW, tvH);
+      ctx.clip();
+      const skyPulse = 0.14 + 0.08 * Math.sin(worldTime * 2.1);
+      const tvGlow = ctx.createLinearGradient(tvX, tvY, tvX, tvY + tvH);
+      tvGlow.addColorStop(0, `rgba(186, 230, 253, ${skyPulse})`);
+      tvGlow.addColorStop(0.6, `rgba(254, 249, 195, ${skyPulse * 0.55})`);
+      tvGlow.addColorStop(1, 'rgba(74, 222, 128, 0.08)');
+      ctx.fillStyle = tvGlow;
+      ctx.fillRect(tvX, tvY, tvW, tvH);
+      // Nuvem/faixa de luz animada atravessando a tela
+      const sweepX = tvX + ((worldTime * 18) % (tvW + 24)) - 12;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.fillRect(sweepX, tvY + 5, 14, 5);
+      const sweepX2 = tvX + (((worldTime * 12) + 34) % (tvW + 24)) - 12;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+      ctx.fillRect(sweepX2, tvY + 12, 10, 4);
+      // Linhas sutis de TV ligada
+      const scanY = tvY + ((worldTime * 28) % tvH);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+      ctx.fillRect(tvX, scanY, tvW, 2);
+      ctx.restore();
+      // Reflexo luminoso suave da TV sobre o rack e tapete
+      const tvCast = ctx.createRadialGradient(
+        tvX + tvW * 0.5,
+        tvY + tvH + 22,
+        6,
+        tvX + tvW * 0.5,
+        tvY + tvH + 22,
+        92,
+      );
+      tvCast.addColorStop(0, `rgba(186, 230, 253, ${0.14 + 0.04 * Math.sin(worldTime * 3.8)})`);
+      tvCast.addColorStop(1, 'rgba(186, 230, 253, 0)');
+      ctx.fillStyle = tvCast;
+      ctx.beginPath();
+      ctx.ellipse(tvX + tvW * 0.5, tvY + tvH + 22, 92, 42, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Vapor aconchegante subindo das panelas no fogão
+      this.drawInteriorSteam(ctx, HOUSE_DOWNSTAIRS_STEAM_POINTS, camX, camY, worldTime, 28, 0.42);
+
+      // Partículas de poeira dourada nos raios de sol da janela da sala
+      this.drawInteriorSunMotes(ctx, -370 - camX, -70 - camY, 220, 180, worldTime, 10);
+
+      // Marcador sutil no tapete WELCOME ou pé da escada quando perto
+      if (housePrompt === 'exit_house') {
+        this.drawInteriorZoneGlow(ctx, HOUSE_DOWNSTAIRS_EXIT_RECT, camX, camY, worldTime, '#fde047');
+      } else if (housePrompt === 'stairs_up') {
+        this.drawInteriorZoneGlow(ctx, HOUSE_DOWNSTAIRS_STAIRS_UP_RECT, camX, camY, worldTime, '#fde68a');
+      }
+    } else {
+      // Halo quente e pulsante nos dois abajures de cabeceira
+      const lampPulse = 0.24 + 0.05 * Math.sin(worldTime * 2.6);
+      for (const lp of HOUSE_UPSTAIRS_LAMP_POINTS) {
+        const lx = lp.x - camX;
+        const ly = lp.y - camY;
+        const grad = ctx.createRadialGradient(lx, ly, 4, lx, ly, 62);
+        grad.addColorStop(0, `rgba(253, 224, 71, ${lampPulse})`);
+        grad.addColorStop(0.5, `rgba(251, 146, 60, ${lampPulse * 0.45})`);
+        grad.addColorStop(1, 'rgba(251, 146, 60, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 62, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Vapor quentinho subindo da banheira de madeira
+      this.drawInteriorSteam(ctx, HOUSE_UPSTAIRS_STEAM_POINTS, camX, camY, worldTime, 38, 0.50);
+
+      // Partículas douradas nos raios de sol da janela do quarto e banheiro
+      this.drawInteriorSunMotes(ctx, -20 - camX, -45 - camY, 150, 160, worldTime, 8);
+      this.drawInteriorSunMotes(ctx, 430 - camX, -20 - camY, 110, 120, worldTime + 1.5, 5);
+
+      if (housePrompt === 'stairs_down') {
+        this.drawInteriorZoneGlow(ctx, HOUSE_UPSTAIRS_STAIRS_DOWN_RECT, camX, camY, worldTime, '#fde68a');
+      }
+    }
+
+    // 3. Partículas e personagens ordenados por Y-sort
+    particles.render(ctx, 0, 0, camX, camY);
+
+    const actors: DrawableItem[] = [
+      {
+        sortY: player.y,
+        draw: () => {
+          this.drawCharacter(ctx, 0, 0, camX, camY, player, pose, sprites, worldTime, heldBouquet);
+        },
+      },
+    ];
+
+    if (remotePlayer) {
+      if (
+        this.remoteSmoothId !== remotePlayer.characterId ||
+        this.remoteSmoothX === null ||
+        this.remoteSmoothY === null
+      ) {
+        this.remoteSmoothId = remotePlayer.characterId;
+        this.remoteSmoothX = remotePlayer.x;
+        this.remoteSmoothY = remotePlayer.y;
+      } else {
+        const dist = Math.hypot(
+          remotePlayer.x - this.remoteSmoothX,
+          remotePlayer.y - this.remoteSmoothY,
+        );
+        if (dist > 220) {
+          this.remoteSmoothX = remotePlayer.x;
+          this.remoteSmoothY = remotePlayer.y;
+        } else {
+          this.remoteSmoothX += (remotePlayer.x - this.remoteSmoothX) * 0.28;
+          this.remoteSmoothY += (remotePlayer.y - this.remoteSmoothY) * 0.28;
+        }
+      }
+      const rx = this.remoteSmoothX;
+      const ry = this.remoteSmoothY;
+      actors.push({
+        sortY: ry,
+        draw: () => {
+          this.drawRemotePlayer(ctx, 0, 0, camX, camY, remotePlayer, rx, ry, sprites, worldTime);
+        },
+      });
+    } else {
+      this.remoteSmoothX = null;
+      this.remoteSmoothY = null;
+      this.remoteSmoothId = null;
+    }
+
+    actors.sort((a, b) => a.sortY - b.sortY);
+    for (const item of actors) {
+      item.draw();
+    }
+
+    // 3b. Oclusão 2.5D da parede/porta do banheiro no andar superior:
+    // desenha a moldura e a parede frontal sobre o personagem quando ele atravessa a porta
+    if (scene === 'house_upstairs' && bgImg && bgImg.naturalWidth > 0) {
+      const localBehind = isPlayerBehindBathroomWall(player.x, player.y);
+      const remoteBehind =
+        remotePlayer !== null &&
+        isPlayerBehindBathroomWall(
+          this.remoteSmoothX ?? remotePlayer.x,
+          this.remoteSmoothY ?? remotePlayer.y,
+        );
+      if (localBehind || remoteBehind) {
+        ctx.save();
+        ctx.beginPath();
+        HOUSE_UPSTAIRS_BATH_WALL_POLY.forEach((pt, idx) => {
+          const wx = roomLeft + pt.u * HOUSE_ROOM_WIDTH;
+          const wy = roomTop + pt.v * HOUSE_ROOM_HEIGHT;
+          if (idx === 0) ctx.moveTo(wx, wy);
+          else ctx.lineTo(wx, wy);
+        });
+        ctx.closePath();
+        ctx.clip();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bgImg, roomLeft, roomTop, HOUSE_ROOM_WIDTH, HOUSE_ROOM_HEIGHT);
+        ctx.restore();
+      }
+    }
+
+    // 4. Balões de fala acima dos personagens
+    this.drawOverheadPhrases(ctx, 0, 0, camX, camY, player, activeCharacterId, remotePlayer);
+
+    ctx.restore();
+
+    // 5. Fade suave de transição entre vila e cômodos
+    if (sceneFadeAlpha > 0.005) {
+      ctx.save();
+      ctx.fillStyle = `rgba(18, 14, 16, ${Math.min(1, sceneFadeAlpha)})`;
+      ctx.fillRect(0, 0, viewportWidth, viewportHeight);
+      ctx.restore();
+    }
+  }
+
+  private drawInteriorSteam(
+    ctx: CanvasRenderingContext2D,
+    points: Array<{ x: number; y: number }>,
+    camX: number,
+    camY: number,
+    worldTime: number,
+    risePx: number,
+    maxAlpha: number,
+  ): void {
+    ctx.save();
+    for (let i = 0; i < points.length; i += 1) {
+      const pt = points[i];
+      for (let w = 0; w < 3; w += 1) {
+        const p = (worldTime * 0.42 + i * 0.41 + w * 0.33) % 1;
+        const sx = pt.x - camX + Math.sin(p * Math.PI * 2 + w + i) * 7;
+        const sy = pt.y - camY - p * risePx;
+        const r = 4 + p * 8;
+        ctx.globalAlpha = Math.sin(p * Math.PI) * maxAlpha;
+        ctx.fillStyle = '#fffdf7';
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawInteriorSunMotes(
+    ctx: CanvasRenderingContext2D,
+    originX: number,
+    originY: number,
+    width: number,
+    height: number,
+    worldTime: number,
+    count: number,
+  ): void {
+    ctx.save();
+    for (let i = 0; i < count; i += 1) {
+      const seed = i * 37.13;
+      const p = (worldTime * (0.09 + (i % 3) * 0.03) + (seed % 1)) % 1;
+      const mx = originX + ((Math.sin(seed) * 0.5 + 0.5) * width) + Math.sin(worldTime * 0.9 + seed) * 10;
+      const my = originY + p * height;
+      const alpha = Math.sin(p * Math.PI) * 0.42;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.4 + (i % 2) * 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  private drawInteriorZoneGlow(
+    ctx: CanvasRenderingContext2D,
+    rect: { x1: number; y1: number; x2: number; y2: number },
+    camX: number,
+    camY: number,
+    worldTime: number,
+    color: string,
+  ): void {
+    const cx = (rect.x1 + rect.x2) * 0.5 - camX;
+    const cy = (rect.y1 + rect.y2) * 0.5 - camY;
+    const rx = Math.max(24, (rect.x2 - rect.x1) * 0.42);
+    const ry = Math.max(14, (rect.y2 - rect.y1) * 0.34);
+    const pulse = 0.22 + 0.14 * Math.sin(worldTime * 4.2);
+    ctx.save();
+    ctx.globalAlpha = pulse;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
 
   private drawDuckPond(

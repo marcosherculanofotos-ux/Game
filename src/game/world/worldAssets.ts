@@ -8,6 +8,7 @@ import { getPalmSpriteFrames } from './palmTrees';
 import { getSeagullSpriteFrames } from './seagull';
 import { getPigpenSpriteFrames } from './pigpen';
 import { getPorchCatSpriteFrames } from './porchCat';
+import { getHouseInteriorSpriteFrames } from './houseInterior';
 
 const W = '/assets/aistudio/world';
 
@@ -229,6 +230,10 @@ export function getAllWorldSpriteFrames(): SpriteFrameMeta[] {
   push('dog_sleep_01', `${D}/sleep_01.png`, 142, 74);
 
   for (const f of getPorchCatSpriteFrames()) {
+    frames.push(f);
+  }
+
+  for (const f of getHouseInteriorSpriteFrames()) {
     frames.push(f);
   }
 

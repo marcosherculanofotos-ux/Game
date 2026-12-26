@@ -10,6 +10,7 @@ interface TitleOverlayProps {
   roomId: string;
   connectionStatus: ConnectionStatus;
   occupiedSlots: Record<CharacterId, boolean>;
+  selectingSlots?: Record<CharacterId, boolean>;
   slotError: string | null;
   copiedInvite: boolean;
   isJoining?: boolean;
@@ -62,6 +63,7 @@ export function TitleOverlay({
   roomId,
   connectionStatus,
   occupiedSlots,
+  selectingSlots = { marcos: false, noy: false },
   slotError,
   copiedInvite,
   isJoining = false,
@@ -239,6 +241,8 @@ export function TitleOverlay({
         >
           {CHARACTER_LIST.map((character) => {
             const isOccupied = isMultiplayer && occupiedSlots[character.id];
+            const isOtherSelecting =
+              isMultiplayer && !isOccupied && Boolean(selectingSlots[character.id]);
             const isSelected = character.id === activeCharacterId && !isOccupied;
             const visual = CHARACTER_PORTRAITS[character.id];
             return (
@@ -261,10 +265,12 @@ export function TitleOverlay({
                     className={`absolute top-2 right-2 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
                       isOccupied
                         ? 'bg-[#64748B] text-white'
-                        : 'bg-emerald-100 text-emerald-800'
+                        : isOtherSelecting
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-800'
                     }`}
                   >
-                    {isOccupied ? 'Em uso' : 'Livre'}
+                    {isOccupied ? 'Em uso' : isOtherSelecting ? 'Escolhendo' : 'Livre'}
                   </span>
                 )}
                 <div className="flex h-[74px] w-full items-end justify-center overflow-hidden">
@@ -286,7 +292,11 @@ export function TitleOverlay({
                   )}
                 </span>
                 <span className="mt-0.5 text-[10px] font-medium text-[#64748B]">
-                  {isOccupied ? 'Outro jogador' : visual.subtitle}
+                  {isOccupied
+                    ? 'Outro jogador'
+                    : isOtherSelecting
+                      ? 'Outro vendo...'
+                      : visual.subtitle}
                 </span>
               </button>
             );

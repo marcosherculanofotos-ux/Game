@@ -1091,6 +1091,37 @@ export class SoundFX {
     bell(0.0, 587.33, 659.25, 0.11, 0.048);
     bell(0.055, 880.0, 987.77, 0.16, 0.032);
   }
+
+  /** Som suave de porta de madeira / degrau ao entrar, sair ou usar a escada */
+  public playDoorTransition(kind: 'door' | 'stairs' = 'door'): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const step = (delay: number, f1: number, f2: number, dur: number, vol: number) => {
+      if (!this.ctx) return;
+      const t = now + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f1, t);
+      osc.frequency.exponentialRampToValueAtTime(f2, t + dur);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(vol, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    };
+
+    if (kind === 'stairs') {
+      step(0.0, 175, 130, 0.065, 0.07);
+      step(0.09, 210, 155, 0.065, 0.06);
+      step(0.18, 245, 180, 0.075, 0.055);
+    } else {
+      step(0.0, 195, 115, 0.09, 0.09);
+      step(0.07, 320, 420, 0.11, 0.045);
+    }
+  }
 }
 
 

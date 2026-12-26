@@ -79,21 +79,34 @@ interface ActiveTransport {
   sendPlayerState(state: LocalStatePayload, immediate?: boolean): void;
 }
 
+let cachedBackendAvailability: boolean | null = null;
+
 async function detectRoomBackend(roomId: string): Promise<boolean> {
+  if (cachedBackendAvailability !== null) return cachedBackendAvailability;
   if (typeof window === 'undefined' || typeof fetch !== 'function') return false;
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 1400);
+  const timeoutId = window.setTimeout(() => controller.abort(), 1100);
   try {
     const res = await fetch(`/api/room-status?room=${encodeURIComponent(roomId)}`, {
       method: 'GET',
       cache: 'no-store',
       signal: controller.signal,
     });
-    if (!res.ok) return false;
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 405) {
+        cachedBackendAvailability = false;
+      }
+      return false;
+    }
     const contentType = res.headers.get('content-type') ?? '';
-    if (!contentType.includes('application/json')) return false;
+    if (!contentType.includes('application/json')) {
+      cachedBackendAvailability = false;
+      return false;
+    }
     const data = (await res.json()) as { roomId?: unknown };
-    return typeof data?.roomId === 'string';
+    const available = typeof data?.roomId === 'string';
+    cachedBackendAvailability = available;
+    return available;
   } catch {
     return false;
   } finally {
@@ -190,6 +203,10 @@ export class MultiplayerClient {
   public releaseSlot(): void {
     this.pendingClaim = null;
     this.transport?.sendAction({ type: 'slot:release' });
+  }
+
+  public sendSelectingSlot(characterId: CharacterId | null): void {
+    this.sendOrQueue({ type: 'slot:selecting', characterId });
   }
 
   public sendPlayerState(state: LocalStatePayload, immediate = false): void {

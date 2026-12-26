@@ -38,6 +38,7 @@ interface PresencePayload {
   clientId: string;
   online: true;
   slot: CharacterId | null;
+  selecting?: CharacterId | null;
   claimedAt: number | null;
   ts: number;
 }
@@ -52,6 +53,9 @@ type RelayEventEnvelope =
   | { type: 'dialogue:cleared'; epoch: number; fromClientId: string }
   | { type: 'flower:transfer'; transfer: FlowerTransferEvent; fromClientId: string }
   | { type: 'world:event'; event: WorldActionEvent; fromClientId: string }
+  | { type: 'slot:claimed_fast'; clientId: string; characterId: CharacterId; claimedAt: number }
+  | { type: 'slot:released_fast'; clientId: string; characterId: CharacterId }
+  | { type: 'slot:selecting'; clientId: string; characterId: CharacterId | null }
   | { type: 'sync:request'; fromClientId: string }
   | {
       type: 'sync:bundle';
@@ -241,6 +245,7 @@ export class RelayRoomTransport {
 
   // Estado local deste jogador
   private claimedCharacter: CharacterId | null = null;
+  private selectingCharacter: CharacterId | null = null;
   private claimedAt: number | null = null;
   private pendingClaim: { characterId: CharacterId; initialState?: LocalStatePayload } | null = null;
   private pendingLocalState: LocalStatePayload | null = null;
@@ -249,6 +254,19 @@ export class RelayRoomTransport {
   private lastStateSignature = '';
 
   private pageUnloadBound = () => {
+    if (this.claimedCharacter) {
+      this.publishEvent({
+        type: 'slot:released_fast',
+        clientId: this.clientId,
+        characterId: this.claimedCharacter,
+      });
+    } else if (this.selectingCharacter) {
+      this.publishEvent({
+        type: 'slot:selecting',
+        clientId: this.clientId,
+        characterId: null,
+      });
+    }
     this.publishOwnPresence(null, true);
     this.closeSocketCleanly(true);
   };
@@ -283,11 +301,25 @@ export class RelayRoomTransport {
   }
 
   public disconnect(): void {
+    if (this.claimedCharacter) {
+      this.publishEvent({
+        type: 'slot:released_fast',
+        clientId: this.clientId,
+        characterId: this.claimedCharacter,
+      });
+    } else if (this.selectingCharacter) {
+      this.publishEvent({
+        type: 'slot:selecting',
+        clientId: this.clientId,
+        characterId: null,
+      });
+    }
     this.publishOwnPresence(null, true);
     this.destroyed = true;
     this.sessionSeq += 1;
     this.connected = false;
     this.claimedCharacter = null;
+    this.selectingCharacter = null;
     this.claimedAt = null;
     this.pendingClaim = null;
     this.pendingLocalState = null;
@@ -320,12 +352,34 @@ export class RelayRoomTransport {
       return;
     }
 
+    if (msg.type === 'slot:selecting') {
+      this.selectingCharacter = msg.characterId;
+      if (this.connected && !this.claimedCharacter) {
+        this.publishOwnPresence(null, false);
+        this.publishEvent({
+          type: 'slot:selecting',
+          clientId: this.clientId,
+          characterId: msg.characterId,
+        });
+      }
+      return;
+    }
+
     if (msg.type === 'slot:release') {
+      const prev = this.claimedCharacter;
       this.claimedCharacter = null;
+      this.selectingCharacter = null;
       this.claimedAt = null;
       this.pendingClaim = null;
       this.pendingLocalState = null;
       this.lastStateSignature = '';
+      if (prev) {
+        this.publishEvent({
+          type: 'slot:released_fast',
+          clientId: this.clientId,
+          characterId: prev,
+        });
+      }
       this.publishOwnPresence(null, false);
       this.emitRoomSnapshot();
       return;
@@ -359,7 +413,7 @@ export class RelayRoomTransport {
     if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
     const now = performance.now();
-    const signature = `${Math.round(state.x)}|${Math.round(state.y)}|${Math.round(state.z)}|${state.facing}|${state.animState}|${state.activeAction ?? ''}|${state.frameSrc}|${state.flipX ? 1 : 0}|${state.isSwimming ? 1 : 0}|${state.heldBouquet ?? ''}|${state.isSeated ? 1 : 0}`;
+    const signature = `${state.scene ?? 'village'}|${Math.round(state.x)}|${Math.round(state.y)}|${Math.round(state.z)}|${state.facing}|${state.animState}|${state.activeAction ?? ''}|${state.frameSrc}|${state.flipX ? 1 : 0}|${state.isSwimming ? 1 : 0}|${state.heldBouquet ?? ''}|${state.isSeated ? 1 : 0}`;
     if (!immediate && signature === this.lastStateSignature && now - this.lastSendAt < 550) {
       return;
     }
@@ -464,12 +518,22 @@ export class RelayRoomTransport {
 
   private buildSnapshot(): RoomSnapshot {
     const owners = this.computeSlotOwners();
+    const selectingSlots: Record<CharacterId, boolean> = { marcos: false, noy: false };
+    const now = Date.now();
+    for (const [id, p] of this.presences.entries()) {
+      if (id === this.clientId) continue;
+      if (now - p.ts > PRESENCE_STALE_MS) continue;
+      if (!p.slot && p.selecting && VALID_CHARACTERS.has(p.selecting) && !owners[p.selecting]) {
+        selectingSlots[p.selecting] = true;
+      }
+    }
     return {
       roomId: this.roomId,
       slots: {
         marcos: owners.marcos !== null,
         noy: owners.noy !== null,
       },
+      selectingSlots,
       players: {
         marcos: owners.marcos ? this.players.marcos : null,
         noy: owners.noy ? this.players.noy : null,
@@ -618,14 +682,21 @@ export class RelayRoomTransport {
       this.connected = true;
       this.reportStatus('connected');
 
-      // Breve janela (320ms) para os pacotes retidos de presença/chat/rádio/mundo chegarem
-      // antes de decidir conflito de slot ao entrar.
+      // Janela ultrarrápida (100ms) para pacotes retidos terminarem de chegar
+      // antes de decidir conflito ao entrar; a tela já atualiza imediatamente via presence.
       this.clearReadyTimer();
       this.readyTimer = window.setTimeout(() => {
         this.readyTimer = null;
         if (this.destroyed || seq !== this.sessionSeq || !this.connected) return;
         this.hasReceivedInitialState = true;
         this.publishOwnPresence(this.claimedCharacter, false);
+        if (!this.claimedCharacter && this.selectingCharacter) {
+          this.publishEvent({
+            type: 'slot:selecting',
+            clientId: this.clientId,
+            characterId: this.selectingCharacter,
+          });
+        }
         this.publishEvent({ type: 'sync:request', fromClientId: this.clientId });
         this.emitRoomSnapshot();
 
@@ -641,7 +712,7 @@ export class RelayRoomTransport {
         }
 
         this.flushPendingOutgoing();
-      }, 320);
+      }, 100);
       return;
     }
 
@@ -809,9 +880,8 @@ export class RelayRoomTransport {
       }
     }
 
-    if (this.hasReceivedInitialState) {
-      this.emitRoomSnapshot();
-    }
+    // Atualiza a UI imediatamente (sem esperar readyTimer) para o outro jogador nunca atrasar
+    this.emitRoomSnapshot();
   }
 
   private handleRelayEvent(env: RelayEventEnvelope): void {
@@ -842,6 +912,73 @@ export class RelayRoomTransport {
         if (this.seenTransferIds.size > 400) this.seenTransferIds.clear();
         this.seenTransferIds.add(transfer.id);
         this.callbacks.onFlowerTransferred?.(transfer);
+        break;
+      }
+      case 'slot:claimed_fast': {
+        if (env.clientId === this.clientId || !VALID_CHARACTERS.has(env.characterId)) return;
+        const prev = this.presences.get(env.clientId);
+        this.presences.set(env.clientId, {
+          clientId: env.clientId,
+          online: true,
+          slot: env.characterId,
+          selecting: null,
+          claimedAt: env.claimedAt,
+          ts: Date.now(),
+        });
+        this.cancelRemoteLeave(env.characterId);
+        // Se perdemos uma disputa simultânea de slot, rejeita imediatamente
+        if (this.claimedCharacter === env.characterId) {
+          const myAt = this.claimedAt ?? Date.now();
+          if (
+            env.claimedAt < myAt ||
+            (env.claimedAt === myAt && env.clientId < this.clientId)
+          ) {
+            const lost = this.claimedCharacter;
+            this.claimedCharacter = null;
+            this.claimedAt = null;
+            this.publishOwnPresence(null, false);
+            this.callbacks.onSlotRejected?.(
+              lost,
+              `${lost === 'marcos' ? 'Marcos' : 'Noy'} já está sendo controlado por outro jogador.`,
+              this.buildSnapshot(),
+            );
+            return;
+          }
+        }
+        if (!prev || prev.slot !== env.characterId) {
+          this.emitRoomSnapshot();
+        }
+        break;
+      }
+      case 'slot:released_fast': {
+        if (env.clientId === this.clientId) return;
+        const existing = this.presences.get(env.clientId);
+        if (existing) {
+          existing.slot = null;
+          existing.selecting = null;
+          existing.claimedAt = null;
+          existing.ts = Date.now();
+        }
+        if (env.characterId !== this.claimedCharacter) {
+          this.cancelRemoteLeave(env.characterId);
+          this.players[env.characterId] = null;
+          this.callbacks.onRemotePlayerLeft?.(env.characterId);
+        }
+        this.emitRoomSnapshot();
+        break;
+      }
+      case 'slot:selecting': {
+        if (env.clientId === this.clientId) return;
+        const existing = this.presences.get(env.clientId);
+        this.presences.set(env.clientId, {
+          clientId: env.clientId,
+          online: true,
+          slot: existing?.slot ?? null,
+          selecting: env.characterId,
+          claimedAt: existing?.claimedAt ?? null,
+          ts: Date.now(),
+        });
+        this.emitRoomSnapshot();
         break;
       }
       case 'world:event': {
@@ -923,7 +1060,15 @@ export class RelayRoomTransport {
     }
 
     this.claimedCharacter = characterId;
+    this.selectingCharacter = null;
     this.claimedAt = Date.now();
+    // Publica evento instantâneo ao vivo + presença retida para o outro player ver na hora
+    this.publishEvent({
+      type: 'slot:claimed_fast',
+      clientId: this.clientId,
+      characterId,
+      claimedAt: this.claimedAt,
+    });
     this.publishOwnPresence(characterId, false);
 
     const init = initialState ?? this.pendingLocalState;
@@ -1173,6 +1318,7 @@ export class RelayRoomTransport {
       clientId: this.clientId,
       online: true,
       slot,
+      selecting: slot ? null : this.selectingCharacter,
       claimedAt: slot ? (this.claimedAt ?? Date.now()) : null,
       ts: Date.now(),
     };

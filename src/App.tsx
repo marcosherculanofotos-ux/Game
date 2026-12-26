@@ -1,7 +1,11 @@
 import {
+  ArrowDown,
+  ArrowUp,
   Coffee,
+  DoorOpen,
   Fish,
   Gamepad2,
+  Image as ImageIcon,
   MessageCircle,
   Minimize2,
   Pause,
@@ -12,6 +16,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CommandsPanel } from './components/CommandsPanel';
@@ -67,6 +72,7 @@ import {
   type FlowerSpotId,
   type FlowerType,
 } from './game/world/flowers';
+import { COUPLE_PORTRAIT_IMG_SRC } from './game/world/houseInterior';
 
 const INITIAL_TELEMETRY: TelemetrySnapshot = {
   xMeters: 0,
@@ -85,6 +91,8 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   fishingPhase: 'idle',
   chairState: 'idle',
   radioNear: false,
+  scene: 'village',
+  housePrompt: null,
 };
 
 const INITIAL_GARDEN: GardenSnapshot = {
@@ -150,6 +158,10 @@ export default function App() {
     marcos: false,
     noy: false,
   });
+  const [selectingSlots, setSelectingSlots] = useState<Record<CharacterId, boolean>>({
+    marcos: false,
+    noy: false,
+  });
   const [slotError, setSlotError] = useState<string | null>(null);
   const [isJoiningSlot, setIsJoiningSlot] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -158,6 +170,7 @@ export default function App() {
 
   // Estado do sistema de diálogo (balões animados + histórico rolável)
   const [dialogueOpen, setDialogueOpen] = useState(false);
+  const [portraitOpen, setPortraitOpen] = useState(false);
   const [autoStartVoice, setAutoStartVoice] = useState(false);
   const [dialogueHistory, setDialogueHistory] = useState<DialogueMessage[]>([]);
   const [activeBubbles, setActiveBubbles] = useState<DialogueMessage[]>([]);
@@ -319,6 +332,9 @@ export default function App() {
 
   const syncRoomSnapshot = useCallback((room: RoomSnapshot) => {
     setOccupiedSlots(room.slots);
+    if (room.selectingSlots) {
+      setSelectingSlots(room.selectingSlots);
+    }
 
     if (room.assignedSlot) {
       assignedSlotRef.current = room.assignedSlot;
@@ -408,6 +424,7 @@ export default function App() {
       setRemoteRadioState(null);
       setConnectionStatus('disconnected');
       setOccupiedSlots({ marcos: false, noy: false });
+      setSelectingSlots({ marcos: false, noy: false });
       setSlotError(null);
       return;
     }
@@ -525,7 +542,7 @@ export default function App() {
       });
       mpClientRef.current = client;
       client.connect(cleanedRoom);
-    }, 260);
+    }, 80);
 
     return () => {
       window.clearTimeout(timer);
@@ -570,6 +587,9 @@ export default function App() {
     characterIdRef.current = nextId;
     setCharacterId(nextId);
     engineRef.current?.setCharacter(nextId);
+    if (playModeRef.current === 'multiplayer') {
+      mpClientRef.current?.sendSelectingSlot(nextId);
+    }
   }, []);
 
   const handlePlayModeChange = useCallback((nextPlayMode: PlaySessionMode) => {
@@ -954,6 +974,7 @@ export default function App() {
     }
     dialogueOpenRef.current = false;
     setDialogueOpen(false);
+    setPortraitOpen(false);
     engineRef.current?.resetPlayer();
     applyMode('TITLE_MENU');
   }, [applyMode]);
@@ -1026,6 +1047,11 @@ export default function App() {
       onGardenChange: (snapshot: GardenSnapshot) => setGarden(snapshot),
       onFlowerChange: (snapshot: FlowerSnapshot) => setFlowers(snapshot),
       onCrateOpenRequest: () => handleOpenCrate(),
+      onPortraitOpenRequest: () => {
+        setCommandsOpen(false);
+        setCrateOpen(false);
+        setPortraitOpen(true);
+      },
     }),
     [handleStart, handlePauseToggle, handleOpenCrate, handleTransferBouquet],
   );
@@ -1057,6 +1083,11 @@ export default function App() {
               <h1 className="font-display truncate text-sm font-bold text-[#0F172A] sm:text-lg">
                 {activeName}
               </h1>
+              {telemetry.scene !== 'village' && (
+                <span className="truncate text-[11px] font-semibold text-[#78350F] sm:text-xs">
+                  · {telemetry.scene === 'house_downstairs' ? 'Casa (Térreo)' : 'Casa (2º andar)'}
+                </span>
+              )}
               {playMode === 'multiplayer' && (
                 <span
                   title={
@@ -1203,6 +1234,7 @@ export default function App() {
           roomId={roomId}
           connectionStatus={connectionStatus}
           occupiedSlots={occupiedSlots}
+          selectingSlots={selectingSlots}
           slotError={slotError}
           copiedInvite={copiedInvite}
           isJoining={isJoiningSlot}
@@ -1221,8 +1253,69 @@ export default function App() {
         />
       )}
 
+      {/* Botão contextual da porta da casa, escadas e retrato de Marcos e Noy */}
+      {mode === 'PLAYING' &&
+        !commandsOpen &&
+        !crateOpen &&
+        !portraitOpen &&
+        telemetry.swingState === 'idle' &&
+        telemetry.chairState === 'idle' &&
+        telemetry.housePrompt && (
+          <div
+            className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
+              extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                engineRef.current?.triggerHousePrompt();
+              }}
+              className="pointer-events-auto flex min-h-[44px] cursor-pointer items-center gap-2 rounded-2xl border border-[#92400e]/45 bg-[#FFFBEB]/95 px-4 py-2.5 text-sm font-bold text-[#451A03] shadow-lg backdrop-blur-md transition-transform hover:bg-white active:scale-95"
+            >
+              <span className="font-mono-tabular hidden rounded-md bg-[#92400e] px-1.5 py-0.5 text-xs font-bold text-white sm:inline">
+                E
+              </span>
+              {telemetry.housePrompt === 'enter_house' && (
+                <>
+                  <DoorOpen className="h-4 w-4 text-[#92400e]" />
+                  <span>Entrar em casa</span>
+                </>
+              )}
+              {telemetry.housePrompt === 'exit_house' && (
+                <>
+                  <DoorOpen className="h-4 w-4 text-[#92400e]" />
+                  <span>Sair da casa</span>
+                </>
+              )}
+              {telemetry.housePrompt === 'stairs_up' && (
+                <>
+                  <ArrowUp className="h-4 w-4 text-[#92400e]" />
+                  <span>Subir escada</span>
+                </>
+              )}
+              {telemetry.housePrompt === 'stairs_down' && (
+                <>
+                  <ArrowDown className="h-4 w-4 text-[#92400e]" />
+                  <span>Descer escada</span>
+                </>
+              )}
+              {telemetry.housePrompt === 'view_portrait' && (
+                <>
+                  <ImageIcon className="h-4 w-4 text-[#92400e]" />
+                  <span>Ver foto de Marcos e Noy</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
       {/* Botão compacto de interação com o balanço (desktop e celular) */}
-      {mode === 'PLAYING' && !commandsOpen && telemetry.swingState !== 'idle' && (
+      {mode === 'PLAYING' &&
+        telemetry.scene === 'village' &&
+        !commandsOpen &&
+        telemetry.housePrompt !== 'enter_house' &&
+        telemetry.swingState !== 'idle' && (
         <div
           className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
             extrasOpen ? 'bottom-[242px] sm:bottom-[260px]' : 'bottom-[138px] sm:bottom-8'
@@ -1253,6 +1346,7 @@ export default function App() {
 
       {/* Botão compacto de interação com as cadeiras da mesa de café da manhã */}
       {mode === 'PLAYING' &&
+        telemetry.scene === 'village' &&
         !commandsOpen &&
         !crateOpen &&
         telemetry.swingState === 'idle' &&
@@ -1286,6 +1380,7 @@ export default function App() {
 
       {/* Botão contextual de pescaria na beira do mar ou do cais */}
       {mode === 'PLAYING' &&
+        telemetry.scene === 'village' &&
         !commandsOpen &&
         !crateOpen &&
         telemetry.swingState === 'idle' &&
@@ -1340,7 +1435,11 @@ export default function App() {
         )}
 
       {/* HUD contextual da horta compacta (aparece apenas perto da horta ou da caixa) */}
-      {mode === 'PLAYING' && !commandsOpen && !crateOpen && telemetry.swingState === 'idle' && (
+      {mode === 'PLAYING' &&
+        telemetry.scene === 'village' &&
+        !commandsOpen &&
+        !crateOpen &&
+        telemetry.swingState === 'idle' && (
         <GardenHud
           garden={garden}
           flowerBagTotal={flowers.bagTotal + (flowers.heldBouquet ? 1 : 0)}
@@ -1356,7 +1455,7 @@ export default function App() {
       )}
 
       {/* HUD contextual de flores (buquê na mão, colher do arbusto, entregar ao outro jogador) */}
-      {mode === 'PLAYING' && !commandsOpen && !crateOpen && (
+      {mode === 'PLAYING' && !commandsOpen && !crateOpen && !portraitOpen && (
         <FlowerHud
           flowers={flowers}
           recipientName={characterId === 'marcos' ? 'Noy' : 'Marcos'}
@@ -1365,9 +1464,11 @@ export default function App() {
           isMultiplayer={playMode === 'multiplayer'}
           extrasOpen={extrasOpen}
           hideBottomPrompt={
+            telemetry.scene !== 'village' ||
             telemetry.swingState !== 'idle' ||
             telemetry.chairState !== 'idle' ||
             telemetry.fishingPhase !== 'idle' ||
+            telemetry.housePrompt !== null ||
             garden.nearGarden ||
             garden.nearCrate
           }
@@ -1380,11 +1481,13 @@ export default function App() {
 
       {/* Botão contextual do rádio quando o personagem chega perto dele */}
       {mode === 'PLAYING' &&
+        telemetry.scene === 'village' &&
         !commandsOpen &&
         !crateOpen &&
         !radioOpen &&
         telemetry.swingState === 'idle' &&
         telemetry.chairState === 'idle' &&
+        telemetry.housePrompt === null &&
         telemetry.radioNear && (
           <div
             className={`pointer-events-none fixed inset-x-0 z-20 flex justify-center px-3 ${
@@ -1541,6 +1644,42 @@ export default function App() {
           onClose={() => setRadioOpen(false)}
           onPlayingChange={handleRadioPlayingChange}
         />
+      )}
+
+      {/* Moldura ampliada do retrato de Marcos e Noy na parede da sala */}
+      {mode === 'PLAYING' && portraitOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Retrato de Marcos e Noy"
+          onClick={() => setPortraitOpen(false)}
+          className="fixed inset-0 z-40 flex items-center justify-center bg-[#1c1614]/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative w-full max-w-[360px] rounded-3xl border-[6px] border-[#6b4423] bg-[#FFFBEB] p-3 shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => setPortraitOpen(false)}
+              aria-label="Fechar foto"
+              className="absolute top-3 right-3 z-10 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[#1E293B]/80 text-white shadow transition-colors hover:bg-[#1E293B]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <div className="overflow-hidden rounded-2xl border-2 border-[#a16207]/40 bg-[#4a321e]">
+              <img
+                src={COUPLE_PORTRAIT_IMG_SRC}
+                alt="Retrato de Marcos e Noy"
+                referrerPolicy="no-referrer"
+                className="aspect-square w-full object-cover [image-rendering:pixelated]"
+              />
+            </div>
+            <p className="font-display mt-3 text-center text-base font-bold text-[#451A03]">
+              Marcos &amp; Noy
+            </p>
+          </div>
+        </div>
       )}
     </main>
   );

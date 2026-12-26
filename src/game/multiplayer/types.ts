@@ -1,4 +1,4 @@
-import type { CharacterActionId, CharacterId, FacingDirection, MarcosAnimState } from '../types';
+import type { CharacterActionId, CharacterId, FacingDirection, MarcosAnimState, WorldSceneId } from '../types';
 import type { FlowerSpotId, FlowerType } from '../world/flowers';
 import type { VeggieType } from '../world/garden';
 
@@ -23,6 +23,7 @@ export interface RemotePlayerState {
   isSwimming: boolean;
   heldBouquet: FlowerType | null;
   isSeated: boolean;
+  scene?: WorldSceneId;
   updatedAt: number;
 }
 
@@ -90,6 +91,7 @@ export interface SharedWorldState {
 export interface RoomSnapshot {
   roomId: string;
   slots: Record<CharacterId, boolean>;
+  selectingSlots?: Record<CharacterId, boolean>;
   players: Record<CharacterId, RemotePlayerState | null>;
   dialogueHistory: DialogueMessage[];
   assignedSlot: CharacterId | null;
@@ -110,6 +112,7 @@ export interface FlowerTransferEvent {
 
 export type ClientToServerMessage =
   | { type: 'slot:claim'; characterId: CharacterId; clientId?: string; initialState?: Omit<RemotePlayerState, 'characterId' | 'updatedAt'> }
+  | { type: 'slot:selecting'; characterId: CharacterId | null }
   | { type: 'slot:release' }
   | { type: 'player:state'; state: Omit<RemotePlayerState, 'characterId' | 'updatedAt'> }
   | { type: 'dialogue:send'; id: string; characterId: CharacterId; text: string }

@@ -11,7 +11,14 @@ import { InputManager } from './input/InputManager';
 import { PlayerPhysics } from './physics/PlayerPhysics';
 import { GameRenderer } from './render/GameRenderer';
 import { ParticlePool } from './render/ParticlePool';
-import type { CharacterActionId, CharacterId, GameMode, TelemetrySnapshot } from './types';
+import type {
+  CharacterActionId,
+  CharacterId,
+  GameMode,
+  HousePromptId,
+  TelemetrySnapshot,
+  WorldSceneId,
+} from './types';
 import type {
   RemotePlayerState,
   SharedWorldState,
@@ -105,6 +112,15 @@ import {
 import { HOUSE_MARCOS_META, getAllWorldSpriteFrames } from './world/worldAssets';
 import { isNearVillageRadio } from './world/villageRadio';
 import {
+  HOUSE_PORTRAIT_PLACEMENT,
+  HOUSE_SPAWN_DOWNSTAIRS_FROM_UPSTAIRS,
+  HOUSE_SPAWN_DOWNSTAIRS_FROM_VILLAGE,
+  HOUSE_SPAWN_UPSTAIRS_FROM_DOWNSTAIRS,
+  getActiveHousePrompt,
+  getExteriorHouseDoorInfo,
+  isHouseInteriorBlocked,
+} from './world/houseInterior';
+import {
   SWIM_ENTER_DEPTH,
   SWIM_EXIT_DEPTH,
   createWorldMap,
@@ -133,6 +149,7 @@ export interface GameEngineCallbacks {
   onLocalWorldAction?: (action: WorldActionPayload) => void;
   onFlowerTransferRequest?: (flowerType: FlowerType) => void;
   onNearRemotePlayerChange?: (near: boolean) => void;
+  onPortraitOpenRequest?: () => void;
 }
 
 /**
@@ -184,6 +201,18 @@ export class GameEngine {
   private radioPlaying = false;
   private dogTargetCharacterId: CharacterId | null = null;
   private remoteSwingOccupied = false;
+  private currentScene: WorldSceneId = 'village';
+  private savedVillagePos: { x: number; y: number } | null = null;
+  private sceneTransition: {
+    phase: 'fade_out' | 'fade_in';
+    alpha: number;
+    targetScene: WorldSceneId;
+    spawnX: number;
+    spawnY: number;
+    facing: 'up' | 'down' | 'left' | 'right';
+    soundKind: 'door' | 'stairs';
+  } | null = null;
+  private lastHousePrompt: HousePromptId | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
 
@@ -225,11 +254,14 @@ export class GameEngine {
       },
       onInteract: () => {
         if (this.mode === 'PLAYING') {
-          if (isNearVillageRadio(this.physics.state.x, this.physics.state.y)) {
+          if (this.triggerHousePrompt()) {
+            return;
+          }
+          if (this.currentScene === 'village' && isNearVillageRadio(this.physics.state.x, this.physics.state.y)) {
             this.callbacks.onRadioToggle?.();
             return;
           }
-          if (!this.toggleSwing()) {
+          if (this.currentScene === 'village' && !this.toggleSwing()) {
             this.toggleBreakfastChair();
           }
         }
@@ -366,11 +398,138 @@ export class GameEngine {
 
   public isNearRemotePlayer(maxDist = 175): boolean {
     if (!this.remotePlayer) return false;
+    if ((this.remotePlayer.scene ?? 'village') !== this.currentScene) return false;
     const d = Math.hypot(
       this.physics.state.x - this.remotePlayer.x,
       this.physics.state.y - this.remotePlayer.y,
     );
     return d <= maxDist;
+  }
+
+  public getCurrentScene(): WorldSceneId {
+    return this.currentScene;
+  }
+
+  public triggerHousePrompt(): boolean {
+    if (this.mode !== 'PLAYING' || this.sceneTransition) return false;
+    const prompt = getActiveHousePrompt(this.currentScene, this.physics.state.x, this.physics.state.y);
+    if (!prompt) return false;
+    this.sound.unlock();
+
+    if (prompt === 'view_portrait') {
+      this.callbacks.onPortraitOpenRequest?.();
+      return true;
+    }
+
+    if (prompt === 'enter_house') {
+      const doorInfo = getExteriorHouseDoorInfo();
+      this.savedVillagePos = { x: doorInfo.returnSpawn.x, y: doorInfo.returnSpawn.y };
+      this.startSceneTransition(
+        'house_downstairs',
+        HOUSE_SPAWN_DOWNSTAIRS_FROM_VILLAGE.x,
+        HOUSE_SPAWN_DOWNSTAIRS_FROM_VILLAGE.y,
+        'up',
+        'door',
+      );
+      return true;
+    }
+
+    if (prompt === 'exit_house') {
+      const fallback = getExteriorHouseDoorInfo().returnSpawn;
+      const target = this.savedVillagePos ?? fallback;
+      this.startSceneTransition('village', target.x, target.y, 'down', 'door');
+      return true;
+    }
+
+    if (prompt === 'stairs_up') {
+      this.startSceneTransition(
+        'house_upstairs',
+        HOUSE_SPAWN_UPSTAIRS_FROM_DOWNSTAIRS.x,
+        HOUSE_SPAWN_UPSTAIRS_FROM_DOWNSTAIRS.y,
+        'left',
+        'stairs',
+      );
+      return true;
+    }
+
+    if (prompt === 'stairs_down') {
+      this.startSceneTransition(
+        'house_downstairs',
+        HOUSE_SPAWN_DOWNSTAIRS_FROM_UPSTAIRS.x,
+        HOUSE_SPAWN_DOWNSTAIRS_FROM_UPSTAIRS.y,
+        'down',
+        'stairs',
+      );
+      return true;
+    }
+
+    return false;
+  }
+
+  private startSceneTransition(
+    targetScene: WorldSceneId,
+    spawnX: number,
+    spawnY: number,
+    facing: 'up' | 'down' | 'left' | 'right',
+    soundKind: 'door' | 'stairs',
+  ): void {
+    if (this.sceneTransition) return;
+    if (this.world.swing.occupied) {
+      dismountSwing(this.world.swing);
+    }
+    if (this.world.breakfastChair.occupied !== null) {
+      this.world.breakfastChair.occupied = null;
+    }
+    cancelFishing(this.world.fishing);
+    this.animator.clearActionIf('swimming');
+    this.sound.playDoorTransition(soundKind);
+    this.input.clearAll();
+    this.sceneTransition = {
+      phase: 'fade_out',
+      alpha: 0,
+      targetScene,
+      spawnX,
+      spawnY,
+      facing,
+      soundKind,
+    };
+  }
+
+  private applySceneSwap(transition: {
+    targetScene: WorldSceneId;
+    spawnX: number;
+    spawnY: number;
+    facing: 'up' | 'down' | 'left' | 'right';
+  }): void {
+    this.currentScene = transition.targetScene;
+    this.physics.reset(transition.spawnX, transition.spawnY);
+    this.physics.state.facing = transition.facing;
+    this.physics.state.waterDepth = 0;
+    this.physics.state.isSwimming = false;
+    this.particles.clear();
+    if (transition.targetScene === 'village') {
+      this.renderer.resetCamera(
+        this.physics.state.x,
+        this.physics.state.y,
+        this.viewportWidth,
+        this.viewportHeight,
+        ARENA_CONFIG,
+      );
+    } else {
+      this.renderer.resetInteriorCamera(
+        this.physics.state.x,
+        this.physics.state.y,
+        this.viewportWidth,
+        this.viewportHeight,
+      );
+    }
+    this.lastHousePrompt = getActiveHousePrompt(
+      this.currentScene,
+      this.physics.state.x,
+      this.physics.state.y,
+    );
+    this.emitTelemetry(true);
+    this.pushLocalStateNow();
   }
 
   public getTransferableBouquet(preferred?: FlowerType): FlowerType | null {
@@ -412,6 +571,7 @@ export class GameEngine {
   private getRenderRemotePlayer(): RemotePlayerState | null {
     const base = this.remotePlayer;
     if (!base) return null;
+    if ((base.scene ?? 'village') !== this.currentScene) return null;
 
     let result: RemotePlayerState = base;
 
@@ -887,6 +1047,7 @@ export class GameEngine {
       isSwimming: p.isSwimming,
       heldBouquet: this.world.flowers.heldBouquet,
       isSeated: this.world.swing.occupied || this.world.breakfastChair.occupied !== null,
+      scene: this.currentScene,
     };
   }
 
@@ -899,6 +1060,9 @@ export class GameEngine {
     this.world.breakfastChair.cooldown = 0;
     cancelFishing(this.world.fishing);
     this.world.dog = createInitialDogState();
+    this.currentScene = 'village';
+    this.sceneTransition = null;
+    this.savedVillagePos = null;
     this.physics.reset(this.world.spawnX, this.world.spawnY);
     this.animator.reset();
     this.particles.clear();
@@ -911,6 +1075,7 @@ export class GameEngine {
     );
     this.callbacks.onActionChange?.(null);
     this.emitTelemetry(true);
+    this.pushLocalStateNow();
   }
 
   public whistleDog(): void {
@@ -1211,7 +1376,7 @@ export class GameEngine {
     }
 
     // Clique no outro jogador para entregar um buquê diretamente
-    if (this.remotePlayer) {
+    if (this.remotePlayer && (this.remotePlayer.scene ?? 'village') === this.currentScene) {
       const clickDist = Math.hypot(worldPt.x - this.remotePlayer.x, worldPt.y - (this.remotePlayer.y - 46));
       const playerDist = Math.hypot(
         this.physics.state.x - this.remotePlayer.x,
@@ -1226,6 +1391,19 @@ export class GameEngine {
           return true;
         }
       }
+    }
+
+    // Dentro da casa não há coleta externa, horta ou caixa da vila; permite clicar no quadro do casal
+    if (this.currentScene !== 'village') {
+      if (this.currentScene === 'house_downstairs') {
+        const dx = Math.abs(worldPt.x - HOUSE_PORTRAIT_PLACEMENT.x);
+        const dy = Math.abs(worldPt.y - HOUSE_PORTRAIT_PLACEMENT.y);
+        if (dx <= HOUSE_PORTRAIT_PLACEMENT.size * 0.7 && dy <= HOUSE_PORTRAIT_PLACEMENT.size * 0.7) {
+          this.callbacks.onPortraitOpenRequest?.();
+          return true;
+        }
+      }
+      return false;
     }
 
     // Clique em um arbusto de flores próximo para colher o buquê igual ao arbusto
@@ -1561,6 +1739,139 @@ export class GameEngine {
   private tick(dt: number): void {
     if (this.mode === 'PLAYING') {
       this.worldTime += dt;
+
+      // Avança transição suave de fade ao entrar/sair da casa ou usar a escada
+      if (this.sceneTransition) {
+        const tr = this.sceneTransition;
+        if (tr.phase === 'fade_out') {
+          tr.alpha = Math.min(1, tr.alpha + dt * 4.4);
+          if (tr.alpha >= 1) {
+            this.applySceneSwap(tr);
+            tr.phase = 'fade_in';
+          }
+        } else {
+          tr.alpha = Math.max(0, tr.alpha - dt * 4.2);
+          if (tr.alpha <= 0.005) {
+            this.sceneTransition = null;
+          }
+        }
+      }
+
+      // Silencia animais externos enquanto o jogador estiver dentro da casa
+      if (this.currentScene !== 'village') {
+        this.sound.updatePigProximity(Infinity, 9999, false, dt);
+        this.sound.updateChickenProximity(Infinity, false, dt);
+        this.sound.updateSeagullDistance(Infinity, 0, false);
+
+        if (this.giftActionTimer > 0) {
+          this.giftActionTimer -= dt;
+        }
+        if (this.remoteActionOverride) {
+          this.remoteActionOverride.elapsed += dt;
+          if (
+            this.remoteActionOverride.duration !== null &&
+            this.remoteActionOverride.elapsed >= this.remoteActionOverride.duration
+          ) {
+            this.remoteActionOverride = null;
+          }
+        }
+        if (this.remoteGiftBouquetOverride) {
+          this.remoteGiftBouquetOverride.timer -= dt;
+          if (this.remoteGiftBouquetOverride.timer <= 0) {
+            this.remoteGiftBouquetOverride = null;
+          }
+        }
+        this.renderer.updateOverheadPhrases(dt);
+
+        const nearRemoteNow = this.isNearRemotePlayer(175);
+        if (nearRemoteNow !== this.lastNearRemote) {
+          this.lastNearRemote = nearRemoteNow;
+          this.callbacks.onNearRemotePlayerChange?.(nearRemoteNow);
+        }
+
+        const snapshot = this.sceneTransition
+          ? {
+              moveX: 0,
+              moveY: 0,
+              sprintHeld: false,
+              jumpHeld: false,
+              jumpJustPressed: false,
+              jumpJustReleased: false,
+            }
+          : this.input.consumeSnapshot();
+
+        const interiorScene = this.currentScene;
+        const player = this.physics.update(
+          dt,
+          snapshot,
+          {
+            onJump: () => {
+              this.sound.playJump();
+              this.particles.emitJump(this.physics.state.x, this.physics.state.y);
+            },
+            onLand: (impactSpeed) => {
+              if (impactSpeed > 120) {
+                this.sound.playLand(impactSpeed);
+                this.particles.emitLand(this.physics.state.x, this.physics.state.y, impactSpeed);
+              }
+            },
+            onStep: (speedRatio) => {
+              const speed = Math.hypot(this.physics.state.vx, this.physics.state.vy) || 1;
+              this.sound.playStep(speedRatio * 0.85);
+              this.particles.emitStep(
+                this.physics.state.x,
+                this.physics.state.y,
+                this.physics.state.vx / speed,
+                this.physics.state.vy / speed,
+              );
+            },
+          },
+          (x, y, rx, ry) => isHouseInteriorBlocked(interiorScene, x, y, rx, ry),
+          { speedMultiplier: 0.9, disableJump: false },
+        );
+        player.waterDepth = 0;
+        player.isSwimming = false;
+
+        this.particles.update(dt);
+        const pose = this.animator.update(dt, player, PLAYER_PHYSICS_CONFIG, {
+          onActionEnd: () => {
+            this.callbacks.onActionChange?.(null);
+          },
+        });
+        this.lastPose = pose;
+        this.lastHousePrompt = getActiveHousePrompt(this.currentScene, player.x, player.y);
+
+        this.renderer.updateInteriorCamera(dt, player, this.viewportWidth, this.viewportHeight);
+        this.renderer.render(
+          this.ctx,
+          this.viewportWidth,
+          this.viewportHeight,
+          ARENA_CONFIG,
+          player,
+          pose,
+          this.sprites,
+          this.particles,
+          this.world,
+          this.smoke,
+          this.worldTime,
+          this.activeCharacterId,
+          this.getRenderRemotePlayer(),
+          this.radioPlaying,
+          this.currentScene,
+          this.lastHousePrompt,
+          this.sceneTransition?.alpha ?? 0,
+        );
+        this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
+
+        this.telemetryTimer += dt;
+        if (this.telemetryTimer >= 0.065) {
+          this.telemetryTimer = 0;
+          this.emitTelemetry(false);
+          this.emitFlowers(false);
+        }
+        return;
+      }
+
       this.smoke.update(dt);
       updateWorldCrabs(this.world, dt);
       updatePigpen(
@@ -1749,6 +2060,9 @@ export class GameEngine {
             this.activeCharacterId,
             this.getRenderRemotePlayer(),
             this.radioPlaying,
+            this.currentScene,
+            this.lastHousePrompt,
+            this.sceneTransition?.alpha ?? 0,
           );
           this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
           this.telemetryTimer += dt;
@@ -1798,6 +2112,9 @@ export class GameEngine {
             this.activeCharacterId,
             this.getRenderRemotePlayer(),
             this.radioPlaying,
+            this.currentScene,
+            this.lastHousePrompt,
+            this.sceneTransition?.alpha ?? 0,
           );
           this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
           this.telemetryTimer += dt;
@@ -1940,6 +2257,7 @@ export class GameEngine {
         this.viewportHeight,
         ARENA_CONFIG,
       );
+      this.lastHousePrompt = getActiveHousePrompt(this.currentScene, player.x, player.y);
       this.renderer.render(
         this.ctx,
         this.viewportWidth,
@@ -1955,6 +2273,9 @@ export class GameEngine {
         this.activeCharacterId,
         this.getRenderRemotePlayer(),
         this.radioPlaying,
+        this.currentScene,
+        this.lastHousePrompt,
+        this.sceneTransition?.alpha ?? 0,
       );
       this.callbacks.onLocalStateSync?.(this.getLocalStateSnapshot());
 
@@ -2034,6 +2355,9 @@ export class GameEngine {
         this.activeCharacterId,
         this.getRenderRemotePlayer(),
         this.radioPlaying,
+        this.currentScene,
+        this.lastHousePrompt,
+        this.sceneTransition?.alpha ?? 0,
       );
     }
   }
@@ -2054,8 +2378,10 @@ export class GameEngine {
     const canFish = canFishAt(this.world, p);
     const fishingPhase = this.world.fishing.phase;
     const chairState = getChairInteractionState(this.world.breakfastChair);
-    const radioNear = isNearVillageRadio(p.x, p.y);
-    const key = `${xMeters}|${yMeters}|${zMeters}|${speed}|${p.grounded}|${p.facing}|${animState}|${activeAction ?? ''}|${depthPct}|${p.isSwimming}|${swingState}|${dogState}|${canFish}|${fishingPhase}|${chairState}|${radioNear}`;
+    const radioNear = this.currentScene === 'village' && isNearVillageRadio(p.x, p.y);
+    const housePrompt = getActiveHousePrompt(this.currentScene, p.x, p.y);
+    this.lastHousePrompt = housePrompt;
+    const key = `${xMeters}|${yMeters}|${zMeters}|${speed}|${p.grounded}|${p.facing}|${animState}|${activeAction ?? ''}|${depthPct}|${p.isSwimming}|${swingState}|${dogState}|${canFish}|${fishingPhase}|${chairState}|${radioNear}|${this.currentScene}|${housePrompt ?? ''}`;
     if (!force && key === this.lastTelemetryKey) return;
     this.lastTelemetryKey = key;
 
@@ -2076,6 +2402,8 @@ export class GameEngine {
       fishingPhase,
       chairState,
       radioNear,
+      scene: this.currentScene,
+      housePrompt,
     });
   }
 

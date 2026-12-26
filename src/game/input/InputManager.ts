@@ -242,7 +242,7 @@ export class InputManager {
       return;
     }
 
-    if (e.code === 'KeyB') {
+    if (e.code === 'KeyB' || e.code === 'KeyE') {
       this.onInteract?.();
       return;
     }

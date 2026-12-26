@@ -272,7 +272,7 @@ export class PeerRoomTransport {
     if (!this.connected) return;
 
     const now = performance.now();
-    const signature = `${Math.round(state.x)}|${Math.round(state.y)}|${Math.round(state.z)}|${state.facing}|${state.animState}|${state.activeAction ?? ''}|${state.frameSrc}|${state.flipX ? 1 : 0}|${state.isSwimming ? 1 : 0}|${state.heldBouquet ?? ''}|${state.isSeated ? 1 : 0}`;
+    const signature = `${state.scene ?? 'village'}|${Math.round(state.x)}|${Math.round(state.y)}|${Math.round(state.z)}|${state.facing}|${state.animState}|${state.activeAction ?? ''}|${state.frameSrc}|${state.flipX ? 1 : 0}|${state.isSwimming ? 1 : 0}|${state.heldBouquet ?? ''}|${state.isSeated ? 1 : 0}`;
     if (!immediate && signature === this.lastStateSignature && now - this.lastSendAt < 450) {
       return;
     }
@@ -923,6 +923,7 @@ export class PeerRoomTransport {
         isSwimming: Boolean(init?.isSwimming),
         heldBouquet: init?.heldBouquet ?? null,
         isSeated: Boolean(init?.isSeated),
+        scene: init?.scene ?? 'village',
         updatedAt: Date.now(),
       };
       this.sendToPeer(senderKey, {
