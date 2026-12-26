@@ -757,7 +757,9 @@ export default function App() {
         joinTimerRef.current = null;
         isJoiningSlotRef.current = false;
         setIsJoiningSlot(false);
-        setSlotError('Demorou para conectar à sala. Confira a internet e tente novamente.');
+        setSlotError(
+          'Não foi possível conectar a essa sala agora. Tente trocar o código da sala (ex: vila2) ou abrir o jogo pelo link publicado.',
+        );
       }, 14000);
       const snapshot = engineRef.current?.getLocalStateSnapshot();
       client.claimSlot(characterIdRef.current, snapshot);

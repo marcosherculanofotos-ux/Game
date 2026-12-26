@@ -52,7 +52,7 @@ interface HostPeerSlot {
 }
 
 function buildHostPeerId(roomId: string, slotSuffix: string): string {
-  return `nmv-room-${sanitizeRoomId(roomId)}${slotSuffix}`;
+  return `nmv-v2-room-${sanitizeRoomId(roomId)}${slotSuffix}`;
 }
 
 /**
